@@ -50,14 +50,34 @@ type geminiResponseCandidate struct {
 	Index        int           `json:"index"`
 }
 
+type geminiUsageMetadata struct {
+	PromptTokenCount        int `json:"promptTokenCount"`
+	CandidatesTokenCount    int `json:"candidatesTokenCount"`
+	TotalTokenCount         int `json:"totalTokenCount"`
+	ThoughtsTokenCount      int `json:"thoughtsTokenCount"`
+	CachedContentTokenCount int `json:"cachedContentTokenCount"`
+}
+
+// canonical maps Gemini usage onto the OpenAI usage object. thoughtsTokenCount becomes reasoning_tokens and
+// cachedContentTokenCount becomes cached_tokens.
+func (u geminiUsageMetadata) canonical() *Usage {
+	total := u.TotalTokenCount
+	if total == 0 {
+		total = u.PromptTokenCount + u.CandidatesTokenCount
+	}
+	return &Usage{
+		PromptTokens:            u.PromptTokenCount,
+		CompletionTokens:        u.CandidatesTokenCount,
+		TotalTokens:             total,
+		PromptTokensDetails:     cachedTokensJSON(u.CachedContentTokenCount),
+		CompletionTokensDetails: reasoningTokensJSON(u.ThoughtsTokenCount),
+	}
+}
+
 type geminiResponse struct {
 	Candidates    []geminiResponseCandidate `json:"candidates"`
-	UsageMetadata struct {
-		PromptTokenCount     int `json:"promptTokenCount"`
-		CandidatesTokenCount int `json:"candidatesTokenCount"`
-		TotalTokenCount      int `json:"totalTokenCount"`
-	} `json:"usageMetadata"`
-	ModelVersion string `json:"modelVersion"`
+	UsageMetadata geminiUsageMetadata       `json:"usageMetadata"`
+	ModelVersion  string                    `json:"modelVersion"`
 }
 
 // ChatBackendRequest translates a canonical chat request to Gemini.
@@ -121,11 +141,7 @@ func (*GoogleTranslator) ChatResponseFromBytes(body []byte) (*ChatResponse, erro
 		Object:  "chat.completion",
 		Created: time.Now().Unix(),
 		Model:   g.ModelVersion,
-		Usage: &Usage{
-			PromptTokens:     g.UsageMetadata.PromptTokenCount,
-			CompletionTokens: g.UsageMetadata.CandidatesTokenCount,
-			TotalTokens:      g.UsageMetadata.TotalTokenCount,
-		},
+		Usage:   g.UsageMetadata.canonical(),
 	}
 	for i, c := range g.Candidates {
 		var text, thinking strings.Builder
@@ -271,9 +287,29 @@ type googleStreamReader struct {
 	promptTokens     int
 	completionTokens int
 	totalTokens      int
+	thoughtsTokens   int
+	cachedTokens     int
 }
 
 func (r *googleStreamReader) Close() error { return r.body.Close() }
+
+func (r *googleStreamReader) noteUsage(u geminiUsageMetadata) {
+	if u.PromptTokenCount > 0 {
+		r.promptTokens = u.PromptTokenCount
+	}
+	if u.CandidatesTokenCount > 0 {
+		r.completionTokens = u.CandidatesTokenCount
+	}
+	if u.TotalTokenCount > 0 {
+		r.totalTokens = u.TotalTokenCount
+	}
+	if u.ThoughtsTokenCount > 0 {
+		r.thoughtsTokens = u.ThoughtsTokenCount
+	}
+	if u.CachedContentTokenCount > 0 {
+		r.cachedTokens = u.CachedContentTokenCount
+	}
+}
 
 func (r *googleStreamReader) Next() ([][]byte, bool, error) {
 	for {
@@ -299,15 +335,7 @@ func (r *googleStreamReader) Next() ([][]byte, bool, error) {
 			r.model = g.ModelVersion
 			r.id = "gemini-" + strings.TrimSpace(g.ModelVersion)
 		}
-		if g.UsageMetadata.PromptTokenCount > 0 {
-			r.promptTokens = g.UsageMetadata.PromptTokenCount
-		}
-		if g.UsageMetadata.CandidatesTokenCount > 0 {
-			r.completionTokens = g.UsageMetadata.CandidatesTokenCount
-		}
-		if g.UsageMetadata.TotalTokenCount > 0 {
-			r.totalTokens = g.UsageMetadata.TotalTokenCount
-		}
+		r.noteUsage(g.UsageMetadata)
 		var chunks [][]byte
 		if !r.seenRole {
 			r.seenRole = true
@@ -355,12 +383,8 @@ func (r *googleStreamReader) Next() ([][]byte, bool, error) {
 // finalChunks emits a canonical usage-only ChatStreamChunk (choices empty, usage populated) if any token counts were
 // captured during the stream, then signals done.
 func (r *googleStreamReader) finalChunks() ([][]byte, bool, error) {
-	if r.promptTokens == 0 && r.completionTokens == 0 && r.totalTokens == 0 {
+	if r.promptTokens == 0 && r.completionTokens == 0 && r.totalTokens == 0 && r.thoughtsTokens == 0 && r.cachedTokens == 0 {
 		return nil, true, nil
-	}
-	total := r.totalTokens
-	if total == 0 {
-		total = r.promptTokens + r.completionTokens
 	}
 	chunk := ChatStreamChunk{
 		ID:      r.id,
@@ -368,11 +392,13 @@ func (r *googleStreamReader) finalChunks() ([][]byte, bool, error) {
 		Created: r.created,
 		Model:   r.model,
 		Choices: []ChatStreamChoice{},
-		Usage: &Usage{
-			PromptTokens:     r.promptTokens,
-			CompletionTokens: r.completionTokens,
-			TotalTokens:      total,
-		},
+		Usage: geminiUsageMetadata{
+			PromptTokenCount:        r.promptTokens,
+			CandidatesTokenCount:    r.completionTokens,
+			TotalTokenCount:         r.totalTokens,
+			ThoughtsTokenCount:      r.thoughtsTokens,
+			CachedContentTokenCount: r.cachedTokens,
+		}.canonical(),
 	}
 	out, err := json.Marshal(chunk)
 	if err != nil {

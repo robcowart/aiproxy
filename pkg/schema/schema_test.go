@@ -54,7 +54,7 @@ func TestNormalizeStreamOptions(t *testing.T) {
 
 func TestRegistry_Defaults(t *testing.T) {
 	r := NewRegistry()
-	for _, name := range []string{"openai", "llamacpp", "anthropic", "google"} {
+	for _, name := range []string{"openai", "llamacpp", "vllm", "anthropic", "google", "ollama"} {
 		tr, err := r.Get(name)
 		assert.NoError(t, err, name)
 		assert.Equal(t, name, tr.Name())

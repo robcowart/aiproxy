@@ -120,6 +120,36 @@ func TestOllamaTranslator_ChatResponseFromBytes(t *testing.T) {
 	assert.Equal(t, 12, resp.Usage.PromptTokens)
 	assert.Equal(t, 34, resp.Usage.CompletionTokens)
 	assert.Equal(t, 46, resp.Usage.TotalTokens)
+	assert.Empty(t, resp.Timings)
+}
+
+func TestOllamaTranslator_ChatResponseTimings(t *testing.T) {
+	tr := &OllamaTranslator{}
+	body := []byte(`{
+		"model":"llama3.2",
+		"created_at":"2025-01-02T03:04:05Z",
+		"message":{"role":"assistant","content":"blue"},
+		"done":true,
+		"done_reason":"stop",
+		"prompt_eval_count":26,
+		"prompt_eval_duration":2000000,
+		"eval_count":4,
+		"eval_duration":4000000,
+		"load_duration":1000,
+		"total_duration":9000000
+	}`)
+	resp, err := tr.ChatResponseFromBytes(body)
+	assert.NoError(t, err)
+	var timings llamaTimings
+	assert.NoError(t, json.Unmarshal(resp.Timings, &timings))
+	assert.Equal(t, 26, timings.PromptN)
+	assert.InDelta(t, 2, timings.PromptMs, 1e-9)
+	assert.Equal(t, 4, timings.PredictedN)
+	assert.InDelta(t, 4, timings.PredictedMs, 1e-9)
+	assert.InDelta(t, 2.0/26, timings.PromptPerTokenMs, 1e-9)
+	assert.InDelta(t, float64(26)/2*1000, timings.PromptPerSecond, 1e-6)
+	assert.InDelta(t, 1, timings.PredictedPerTokenMs, 1e-9)
+	assert.InDelta(t, 1000, timings.PredictedPerSecond, 1e-6)
 }
 
 func TestOllamaTranslator_ChatResponseFromBytes_ToolCalls(t *testing.T) {
@@ -187,7 +217,35 @@ func TestOllamaTranslator_StreamNDJSON(t *testing.T) {
 	assert.NotNil(t, usage.Usage)
 	assert.Equal(t, 5, usage.Usage.PromptTokens)
 	assert.Equal(t, 7, usage.Usage.CompletionTokens)
+	assert.Empty(t, usage.Timings)
 	assert.Equal(t, 12, usage.Usage.TotalTokens)
+}
+
+func TestOllamaTranslator_StreamTimings(t *testing.T) {
+	tr := &OllamaTranslator{}
+	nd := `{"model":"llama3.2","created_at":"2025-01-02T03:04:05Z","message":{"role":"assistant","content":"hi"},"done":true,"done_reason":"stop","prompt_eval_count":2,"prompt_eval_duration":3000000,"eval_count":2,"eval_duration":5000000}
+`
+	r, err := tr.NewChatStreamReader(nopCloser{strings.NewReader(nd)})
+	assert.NoError(t, err)
+	var all [][]byte
+	for {
+		chunks, done, err := r.Next()
+		assert.NoError(t, err)
+		all = append(all, chunks...)
+		if done {
+			break
+		}
+	}
+	var last ChatStreamChunk
+	assert.NoError(t, json.Unmarshal(all[len(all)-1], &last))
+	assert.Empty(t, last.Choices)
+	var timings llamaTimings
+	assert.NoError(t, json.Unmarshal(last.Timings, &timings))
+	assert.Equal(t, 2, timings.PromptN)
+	assert.InDelta(t, 3, timings.PromptMs, 1e-9)
+	assert.Equal(t, 2, timings.PredictedN)
+	assert.InDelta(t, 5, timings.PredictedMs, 1e-9)
+	assert.InDelta(t, float64(2)/5*1000, timings.PredictedPerSecond, 1e-6)
 }
 
 func TestOllamaTranslator_Embeddings(t *testing.T) {

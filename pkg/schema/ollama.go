@@ -61,13 +61,15 @@ type ollamaChatRequest struct {
 }
 
 type ollamaChatResponse struct {
-	Model           string        `json:"model"`
-	CreatedAt       string        `json:"created_at"`
-	Message         ollamaMessage `json:"message"`
-	Done            bool          `json:"done"`
-	DoneReason      string        `json:"done_reason"`
-	PromptEvalCount int           `json:"prompt_eval_count"`
-	EvalCount       int           `json:"eval_count"`
+	Model              string        `json:"model"`
+	CreatedAt          string        `json:"created_at"`
+	Message            ollamaMessage `json:"message"`
+	Done               bool          `json:"done"`
+	DoneReason         string        `json:"done_reason"`
+	PromptEvalCount    int           `json:"prompt_eval_count"`
+	EvalCount          int           `json:"eval_count"`
+	PromptEvalDuration int64         `json:"prompt_eval_duration"`
+	EvalDuration       int64         `json:"eval_duration"`
 }
 
 // ChatBackendRequest translates a canonical chat request into a native Ollama /api/chat request.
@@ -154,7 +156,17 @@ func (*OllamaTranslator) ChatResponseFromBytes(body []byte) (*ChatResponse, erro
 			TotalTokens:      o.PromptEvalCount + o.EvalCount,
 		}
 	}
+	timings, err := ollamaTimings(o.PromptEvalCount, o.EvalCount, o.PromptEvalDuration, o.EvalDuration)
+	if err != nil {
+		return nil, err
+	}
+	resp.Timings = timings
 	return resp, nil
+}
+
+// ollamaTimings converts Ollama's nanosecond eval durations into a llama.cpp timings object.
+func ollamaTimings(promptN, predictedN int, promptNs, evalNs int64) (json.RawMessage, error) {
+	return timingsFromDurations(promptN, predictedN, float64(promptNs)/1e6, float64(evalNs)/1e6)
 }
 
 // NewChatStreamReader returns an NDJSON stream reader for Ollama /api/chat streaming responses.
@@ -271,6 +283,8 @@ type ollamaStreamReader struct {
 	seenRole         bool
 	promptTokens     int
 	completionTokens int
+	promptNs         int64
+	evalNs           int64
 }
 
 func (r *ollamaStreamReader) Close() error { return r.body.Close() }
@@ -301,6 +315,12 @@ func (r *ollamaStreamReader) Next() ([][]byte, bool, error) {
 		}
 		if o.EvalCount > 0 {
 			r.completionTokens = o.EvalCount
+		}
+		if o.PromptEvalDuration > 0 {
+			r.promptNs = o.PromptEvalDuration
+		}
+		if o.EvalDuration > 0 {
+			r.evalNs = o.EvalDuration
 		}
 
 		var chunks [][]byte
@@ -362,11 +382,14 @@ func (r *ollamaStreamReader) readLine() ([]byte, error) {
 	return nil, err
 }
 
-// finalChunks emits a trailing usage-only ChatStreamChunk when token counts were observed during the stream. Mirrors
-// the pattern used by the Anthropic and Google stream readers.
+// finalChunks emits a trailing usage chunk when token counts or durations were observed during the stream.
 func (r *ollamaStreamReader) finalChunks() ([][]byte, bool, error) {
-	if r.promptTokens == 0 && r.completionTokens == 0 {
+	if r.promptTokens == 0 && r.completionTokens == 0 && r.promptNs == 0 && r.evalNs == 0 {
 		return nil, true, nil
+	}
+	timings, err := ollamaTimings(r.promptTokens, r.completionTokens, r.promptNs, r.evalNs)
+	if err != nil {
+		return nil, false, err
 	}
 	chunk := ChatStreamChunk{
 		ID:      r.id,
@@ -374,11 +397,14 @@ func (r *ollamaStreamReader) finalChunks() ([][]byte, bool, error) {
 		Created: r.created,
 		Model:   r.model,
 		Choices: []ChatStreamChoice{},
-		Usage: &Usage{
+		Timings: timings,
+	}
+	if r.promptTokens > 0 || r.completionTokens > 0 {
+		chunk.Usage = &Usage{
 			PromptTokens:     r.promptTokens,
 			CompletionTokens: r.completionTokens,
 			TotalTokens:      r.promptTokens + r.completionTokens,
-		},
+		}
 	}
 	out, err := json.Marshal(chunk)
 	if err != nil {

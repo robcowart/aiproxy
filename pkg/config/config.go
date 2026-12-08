@@ -24,6 +24,7 @@ type SchemaName string
 const (
 	SchemaLlamaCPP  SchemaName = "llamacpp"
 	SchemaOpenAI    SchemaName = "openai"
+	SchemaVLLM      SchemaName = "vllm"
 	SchemaAnthropic SchemaName = "anthropic"
 	SchemaGoogle    SchemaName = "google"
 	SchemaOllama    SchemaName = "ollama"
@@ -199,7 +200,7 @@ func (c *Config) Validate() error {
 			return fmt.Errorf("pools[%d] (%s): invalid endpoint %q", i, p.Model, p.Endpoint)
 		}
 		switch p.Schema {
-		case SchemaLlamaCPP, SchemaOpenAI, SchemaAnthropic, SchemaGoogle, SchemaOllama:
+		case SchemaLlamaCPP, SchemaOpenAI, SchemaVLLM, SchemaAnthropic, SchemaGoogle, SchemaOllama:
 		default:
 			return fmt.Errorf("pools[%d] (%s): invalid schema %q", i, p.Model, p.Schema)
 		}

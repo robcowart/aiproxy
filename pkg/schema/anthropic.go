@@ -48,10 +48,27 @@ type anthropicResponse struct {
 	Role       string          `json:"role"`
 	Content    []anthropicPart `json:"content"`
 	StopReason string          `json:"stop_reason"`
-	Usage      struct {
-		InputTokens  int `json:"input_tokens"`
-		OutputTokens int `json:"output_tokens"`
-	} `json:"usage"`
+	Usage      anthropicUsage  `json:"usage"`
+}
+
+// anthropicUsage is the Messages API usage object. input_tokens excludes cache reads and cache writes.
+type anthropicUsage struct {
+	InputTokens              int `json:"input_tokens"`
+	OutputTokens             int `json:"output_tokens"`
+	CacheReadInputTokens     int `json:"cache_read_input_tokens"`
+	CacheCreationInputTokens int `json:"cache_creation_input_tokens"`
+}
+
+// canonical reports prompt_tokens as the full prompt (uncached input plus cache read and cache creation).
+// cached_tokens is the cache-read portion, matching the OpenAI usage shape.
+func (u anthropicUsage) canonical() *Usage {
+	prompt := u.InputTokens + u.CacheReadInputTokens + u.CacheCreationInputTokens
+	return &Usage{
+		PromptTokens:        prompt,
+		CompletionTokens:    u.OutputTokens,
+		TotalTokens:         prompt + u.OutputTokens,
+		PromptTokensDetails: cachedTokensJSON(u.CacheReadInputTokens),
+	}
 }
 
 // ChatBackendRequest translates a canonical chat request to Anthropic Messages.
@@ -139,11 +156,7 @@ func (*AnthropicTranslator) ChatResponseFromBytes(body []byte) (*ChatResponse, e
 			},
 			FinishReason: anthropicFinishReason(a.StopReason),
 		}},
-		Usage: &Usage{
-			PromptTokens:     a.Usage.InputTokens,
-			CompletionTokens: a.Usage.OutputTokens,
-			TotalTokens:      a.Usage.InputTokens + a.Usage.OutputTokens,
-		},
+		Usage: a.Usage.canonical(),
 	}, nil
 }
 
@@ -266,14 +279,16 @@ func messageContentToText(raw json.RawMessage) (string, error) {
 }
 
 type anthropicStreamReader struct {
-	body         io.ReadCloser
-	sse          *SSEScanner
-	id           string
-	model        string
-	created      int64
-	idxMap       map[int]string
-	inputTokens  int
-	outputTokens int
+	body                io.ReadCloser
+	sse                 *SSEScanner
+	id                  string
+	model               string
+	created             int64
+	idxMap              map[int]string
+	inputTokens         int
+	outputTokens        int
+	cacheReadTokens     int
+	cacheCreationTokens int
 }
 
 func (r *anthropicStreamReader) Close() error { return r.body.Close() }
@@ -316,7 +331,7 @@ func (r *anthropicStreamReader) Next() ([][]byte, bool, error) {
 // captured during the stream, then signals done. When no usage was observed (unusual for Anthropic), it just signals
 // done with no chunks.
 func (r *anthropicStreamReader) finalChunks() ([][]byte, bool, error) {
-	if r.inputTokens == 0 && r.outputTokens == 0 {
+	if r.inputTokens == 0 && r.outputTokens == 0 && r.cacheReadTokens == 0 && r.cacheCreationTokens == 0 {
 		return nil, true, nil
 	}
 	chunk := ChatStreamChunk{
@@ -325,11 +340,12 @@ func (r *anthropicStreamReader) finalChunks() ([][]byte, bool, error) {
 		Created: r.created,
 		Model:   r.model,
 		Choices: []ChatStreamChoice{},
-		Usage: &Usage{
-			PromptTokens:     r.inputTokens,
-			CompletionTokens: r.outputTokens,
-			TotalTokens:      r.inputTokens + r.outputTokens,
-		},
+		Usage: anthropicUsage{
+			InputTokens:              r.inputTokens,
+			OutputTokens:             r.outputTokens,
+			CacheReadInputTokens:     r.cacheReadTokens,
+			CacheCreationInputTokens: r.cacheCreationTokens,
+		}.canonical(),
 	}
 	out, err := json.Marshal(chunk)
 	if err != nil {
@@ -343,12 +359,9 @@ func (r *anthropicStreamReader) handleEvent(event string, data []byte) (ChatStre
 	case "message_start":
 		var m struct {
 			Message struct {
-				ID    string `json:"id"`
-				Model string `json:"model"`
-				Usage struct {
-					InputTokens  int `json:"input_tokens"`
-					OutputTokens int `json:"output_tokens"`
-				} `json:"usage"`
+				ID    string         `json:"id"`
+				Model string         `json:"model"`
+				Usage anthropicUsage `json:"usage"`
 			} `json:"message"`
 		}
 		if err := json.Unmarshal(data, &m); err != nil {
@@ -356,12 +369,7 @@ func (r *anthropicStreamReader) handleEvent(event string, data []byte) (ChatStre
 		}
 		r.id = m.Message.ID
 		r.model = m.Message.Model
-		if m.Message.Usage.InputTokens > 0 {
-			r.inputTokens = m.Message.Usage.InputTokens
-		}
-		if m.Message.Usage.OutputTokens > 0 {
-			r.outputTokens = m.Message.Usage.OutputTokens
-		}
+		r.noteUsage(m.Message.Usage)
 		return r.baseChunk(Delta{Role: "assistant"}, ""), true, false, nil
 
 	case "content_block_start":
@@ -405,20 +413,12 @@ func (r *anthropicStreamReader) handleEvent(event string, data []byte) (ChatStre
 			Delta struct {
 				StopReason string `json:"stop_reason"`
 			} `json:"delta"`
-			Usage struct {
-				InputTokens  int `json:"input_tokens"`
-				OutputTokens int `json:"output_tokens"`
-			} `json:"usage"`
+			Usage anthropicUsage `json:"usage"`
 		}
 		if err := json.Unmarshal(data, &m); err != nil {
 			return ChatStreamChunk{}, false, false, err
 		}
-		if m.Usage.InputTokens > 0 {
-			r.inputTokens = m.Usage.InputTokens
-		}
-		if m.Usage.OutputTokens > 0 {
-			r.outputTokens = m.Usage.OutputTokens
-		}
+		r.noteUsage(m.Usage)
 		if m.Delta.StopReason == "" {
 			return ChatStreamChunk{}, false, false, nil
 		}
@@ -429,6 +429,21 @@ func (r *anthropicStreamReader) handleEvent(event string, data []byte) (ChatStre
 
 	default:
 		return ChatStreamChunk{}, false, false, nil
+	}
+}
+
+func (r *anthropicStreamReader) noteUsage(u anthropicUsage) {
+	if u.InputTokens > 0 {
+		r.inputTokens = u.InputTokens
+	}
+	if u.OutputTokens > 0 {
+		r.outputTokens = u.OutputTokens
+	}
+	if u.CacheReadInputTokens > 0 {
+		r.cacheReadTokens = u.CacheReadInputTokens
+	}
+	if u.CacheCreationInputTokens > 0 {
+		r.cacheCreationTokens = u.CacheCreationInputTokens
 	}
 }
 

@@ -55,12 +55,13 @@ type Registry struct {
 	byName map[string]Translator
 }
 
-// NewRegistry returns the default registry populated with all built-in translators (llamacpp, openai, anthropic,
+// NewRegistry returns the default registry populated with all built-in translators (llamacpp, openai, vllm, anthropic,
 // google, ollama).
 func NewRegistry() *Registry {
-	r := &Registry{byName: make(map[string]Translator, 5)}
+	r := &Registry{byName: make(map[string]Translator, 6)}
 	r.Register(&LlamaCPPTranslator{})
 	r.Register(&OpenAITranslator{})
+	r.Register(&VLLMTranslator{})
 	r.Register(&AnthropicTranslator{})
 	r.Register(&GoogleTranslator{})
 	r.Register(&OllamaTranslator{})

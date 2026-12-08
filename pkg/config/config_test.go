@@ -369,7 +369,7 @@ pools:
 }
 
 func TestLoad_InfillEndpoint_RejectedOnNonLlamaCPPSchemas(t *testing.T) {
-	for _, sch := range []string{"openai", "anthropic", "google", "ollama"} {
+	for _, sch := range []string{"openai", "vllm", "anthropic", "google", "ollama"} {
 		t.Run(sch, func(t *testing.T) {
 			y := fmt.Sprintf(`
 server:

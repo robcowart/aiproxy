@@ -21,6 +21,7 @@ func (f *Frontend) handleChatCompletions(w http.ResponseWriter, r *http.Request)
 		writeError(w, http.StatusBadRequest, "invalid_request", fmt.Sprintf("parse body: %v", err))
 		return
 	}
+	schema.NormalizeChatRequest(&req)
 	pool := f.resolvePool(w, req.Model, config.EndpointChatCompletions)
 	if pool == nil {
 		return

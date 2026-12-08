@@ -90,6 +90,36 @@ func TestGoogleTranslator_Stream(t *testing.T) {
 	assert.Equal(t, 10, last.Usage.TotalTokens)
 }
 
+func TestGoogleTranslator_UsageDetails(t *testing.T) {
+	tr := &GoogleTranslator{}
+	body := []byte(`{"candidates":[{"content":{"parts":[{"text":"hi"}]},"finishReason":"STOP","index":0}],"modelVersion":"gemini-2.0","usageMetadata":{"promptTokenCount":20,"candidatesTokenCount":6,"totalTokenCount":35,"thoughtsTokenCount":9,"cachedContentTokenCount":4}}`)
+	resp, err := tr.ChatResponseFromBytes(body)
+	assert.NoError(t, err)
+	assert.Equal(t, 20, resp.Usage.PromptTokens)
+	assert.Equal(t, 6, resp.Usage.CompletionTokens)
+	assert.Equal(t, 35, resp.Usage.TotalTokens)
+	assert.JSONEq(t, `{"cached_tokens":4}`, string(resp.Usage.PromptTokensDetails))
+	assert.JSONEq(t, `{"reasoning_tokens":9}`, string(resp.Usage.CompletionTokensDetails))
+
+	sse := "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"hi\"}]},\"finishReason\":\"STOP\",\"index\":0}],\"modelVersion\":\"gemini-2.0\",\"usageMetadata\":{\"promptTokenCount\":20,\"candidatesTokenCount\":6,\"totalTokenCount\":35,\"thoughtsTokenCount\":9,\"cachedContentTokenCount\":4}}\n\n"
+	rd, err := tr.NewChatStreamReader(nopCloser{strings.NewReader(sse)})
+	assert.NoError(t, err)
+	var all [][]byte
+	for {
+		chunks, done, err := rd.Next()
+		assert.NoError(t, err)
+		all = append(all, chunks...)
+		if done {
+			break
+		}
+	}
+	var last ChatStreamChunk
+	assert.NoError(t, json.Unmarshal(all[len(all)-1], &last))
+	assert.Equal(t, 20, last.Usage.PromptTokens)
+	assert.Equal(t, 9, reasoningTokens(t, last.Usage))
+	assert.JSONEq(t, `{"cached_tokens":4}`, string(last.Usage.PromptTokensDetails))
+}
+
 func TestGoogleTranslator_Models(t *testing.T) {
 	tr := &GoogleTranslator{}
 	breq, err := tr.ModelsBackendRequest()

@@ -80,6 +80,38 @@ func TestAnthropicTranslator_Stream(t *testing.T) {
 	assert.Equal(t, 15, last.Usage.TotalTokens)
 }
 
+func TestAnthropicTranslator_CacheTokens(t *testing.T) {
+	tr := &AnthropicTranslator{}
+	body := []byte(`{"id":"m1","model":"claude","role":"assistant","content":[{"type":"text","text":"hello"}],"stop_reason":"end_turn","usage":{"input_tokens":10,"cache_creation_input_tokens":5,"cache_read_input_tokens":40,"output_tokens":7}}`)
+	resp, err := tr.ChatResponseFromBytes(body)
+	assert.NoError(t, err)
+	assert.Equal(t, 55, resp.Usage.PromptTokens)
+	assert.Equal(t, 7, resp.Usage.CompletionTokens)
+	assert.Equal(t, 62, resp.Usage.TotalTokens)
+	assert.JSONEq(t, `{"cached_tokens":40}`, string(resp.Usage.PromptTokensDetails))
+
+	sse := "event: message_start\ndata: {\"message\":{\"id\":\"m1\",\"model\":\"claude\",\"usage\":{\"input_tokens\":10,\"cache_read_input_tokens\":40,\"cache_creation_input_tokens\":5}}}\n\n" +
+		"event: message_delta\ndata: {\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":7}}\n\n" +
+		"event: message_stop\ndata: {}\n\n"
+	rd, err := tr.NewChatStreamReader(nopCloser{strings.NewReader(sse)})
+	assert.NoError(t, err)
+	var all [][]byte
+	for {
+		chunks, done, err := rd.Next()
+		assert.NoError(t, err)
+		all = append(all, chunks...)
+		if done {
+			break
+		}
+	}
+	var last ChatStreamChunk
+	assert.NoError(t, json.Unmarshal(all[len(all)-1], &last))
+	assert.Equal(t, 55, last.Usage.PromptTokens)
+	assert.Equal(t, 7, last.Usage.CompletionTokens)
+	assert.Equal(t, 62, last.Usage.TotalTokens)
+	assert.JSONEq(t, `{"cached_tokens":40}`, string(last.Usage.PromptTokensDetails))
+}
+
 func TestAnthropicTranslator_UnsupportedEndpoints(t *testing.T) {
 	tr := &AnthropicTranslator{}
 	_, err := tr.EmbeddingsBackendRequest(&EmbeddingsRequest{})

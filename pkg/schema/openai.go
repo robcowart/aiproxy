@@ -41,7 +41,7 @@ func (*OpenAITranslator) ChatResponseFromBytes(body []byte) (*ChatResponse, erro
 
 // NewChatStreamReader wraps the backend SSE response.
 func (*OpenAITranslator) NewChatStreamReader(body io.ReadCloser) (StreamReader, error) {
-	return &openAIStreamReader{body: body, sse: NewSSEScanner(body)}, nil
+	return newOpenAIStreamReader(body, nil), nil
 }
 
 // EmbeddingsBackendRequest marshals the canonical request to /v1/embeddings.
@@ -106,11 +106,16 @@ func (*OpenAITranslator) ModelsResponseFromBytes(body []byte) ([]ModelInfo, erro
 	return wrapper.Data, nil
 }
 
-// openAIStreamReader re-emits backend SSE data frames verbatim (after parsing and re-marshaling to the canonical
-// ChatStreamChunk shape, which preserves reasoning_content whether it appears on delta or message).
+// openAIStreamReader re-emits backend SSE data frames as canonical ChatStreamChunk values.
+// normalize, when set, rewrites each payload before it is decoded. The vLLM schema uses it.
 type openAIStreamReader struct {
-	body io.ReadCloser
-	sse  *SSEScanner
+	body      io.ReadCloser
+	sse       *SSEScanner
+	normalize func([]byte) ([]byte, error)
+}
+
+func newOpenAIStreamReader(body io.ReadCloser, normalize func([]byte) ([]byte, error)) *openAIStreamReader {
+	return &openAIStreamReader{body: body, sse: NewSSEScanner(body), normalize: normalize}
 }
 
 func (r *openAIStreamReader) Next() ([][]byte, bool, error) {
@@ -128,6 +133,12 @@ func (r *openAIStreamReader) Next() ([][]byte, bool, error) {
 		data := bytes.TrimSpace(ev.Data)
 		if bytes.Equal(data, []byte("[DONE]")) {
 			return nil, true, nil
+		}
+		if r.normalize != nil {
+			data, err = r.normalize(data)
+			if err != nil {
+				return nil, false, err
+			}
 		}
 		var chunk ChatStreamChunk
 		if err := json.Unmarshal(data, &chunk); err != nil {

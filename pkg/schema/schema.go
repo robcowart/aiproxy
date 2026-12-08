@@ -58,24 +58,42 @@ func NormalizeStreamOptions(raw json.RawMessage) (json.RawMessage, bool, error) 
 // ChatRequest is the canonical OpenAI /v1/chat/completions request body. Content fields are kept as json.RawMessage so
 // that string and multi-part content shapes both round-trip without loss.
 type ChatRequest struct {
-	Model            string          `json:"model"`
-	Messages         []Message       `json:"messages"`
-	Stream           bool            `json:"stream,omitempty"`
-	Temperature      *float64        `json:"temperature,omitempty"`
-	TopP             *float64        `json:"top_p,omitempty"`
-	MaxTokens        *int            `json:"max_tokens,omitempty"`
-	MaxCompletionTok *int            `json:"max_completion_tokens,omitempty"`
-	N                *int            `json:"n,omitempty"`
-	Stop             json.RawMessage `json:"stop,omitempty"`
-	PresencePenalty  *float64        `json:"presence_penalty,omitempty"`
-	FrequencyPenalty *float64        `json:"frequency_penalty,omitempty"`
-	Seed             *int64          `json:"seed,omitempty"`
-	User             string          `json:"user,omitempty"`
-	Tools            json.RawMessage `json:"tools,omitempty"`
-	ToolChoice       json.RawMessage `json:"tool_choice,omitempty"`
-	ResponseFormat   json.RawMessage `json:"response_format,omitempty"`
-	ReasoningEffort  string          `json:"reasoning_effort,omitempty"`
-	StreamOptions    json.RawMessage `json:"stream_options,omitempty"`
+	Model              string          `json:"model"`
+	Messages           []Message       `json:"messages"`
+	Stream             bool            `json:"stream,omitempty"`
+	Temperature        *float64        `json:"temperature,omitempty"`
+	TopP               *float64        `json:"top_p,omitempty"`
+	MaxTokens          *int            `json:"max_tokens,omitempty"`
+	MaxCompletionTok   *int            `json:"max_completion_tokens,omitempty"`
+	N                  *int            `json:"n,omitempty"`
+	Stop               json.RawMessage `json:"stop,omitempty"`
+	PresencePenalty    *float64        `json:"presence_penalty,omitempty"`
+	FrequencyPenalty   *float64        `json:"frequency_penalty,omitempty"`
+	Seed               *int64          `json:"seed,omitempty"`
+	User               string          `json:"user,omitempty"`
+	Tools              json.RawMessage `json:"tools,omitempty"`
+	ToolChoice         json.RawMessage `json:"tool_choice,omitempty"`
+	ResponseFormat     json.RawMessage `json:"response_format,omitempty"`
+	ReasoningEffort    string          `json:"reasoning_effort,omitempty"`
+	ReasoningFormat    string          `json:"reasoning_format,omitempty"`
+	IncludeReasoning   *bool           `json:"include_reasoning,omitempty"`
+	ChatTemplateKwargs json.RawMessage `json:"chat_template_kwargs,omitempty"`
+	StreamOptions      json.RawMessage `json:"stream_options,omitempty"`
+}
+
+// NormalizeChatRequest copies a vLLM-style message reasoning field into reasoning_content.
+// The canonical request then carries one name, which llama.cpp and vLLM both accept on input.
+func NormalizeChatRequest(req *ChatRequest) {
+	if req == nil {
+		return
+	}
+	for i := range req.Messages {
+		msg := &req.Messages[i]
+		if msg.ReasoningContent == "" && msg.Reasoning != "" {
+			msg.ReasoningContent = msg.Reasoning
+		}
+		msg.Reasoning = ""
+	}
 }
 
 // Message is a chat message (prompt or response).
@@ -83,13 +101,14 @@ type Message struct {
 	Role             string          `json:"role"`
 	Content          json.RawMessage `json:"content,omitempty"`
 	ReasoningContent string          `json:"reasoning_content,omitempty"`
+	Reasoning        string          `json:"reasoning,omitempty"`
 	Name             string          `json:"name,omitempty"`
 	ToolCalls        json.RawMessage `json:"tool_calls,omitempty"`
 	ToolCallID       string          `json:"tool_call_id,omitempty"`
 }
 
-// ChatResponse is the canonical OpenAI /v1/chat/completions non-stream body. Timings is an opaque pass-through for
-// backend-specific timing blocks (e.g., llama.cpp's top-level `timings` object).
+// ChatResponse is the canonical OpenAI /v1/chat/completions non-stream body. Timings is llama.cpp's timings object.
+// llama.cpp sends it directly. vLLM builds it from usage and metrics. Ollama builds it from prompt and eval durations.
 type ChatResponse struct {
 	ID                string          `json:"id"`
 	Object            string          `json:"object"`
@@ -109,8 +128,8 @@ type ChatChoice struct {
 	Logprobs     json.RawMessage `json:"logprobs,omitempty"`
 }
 
-// ChatStreamChunk is the canonical streamed delta payload. Timings is an opaque pass-through for backend-specific
-// timing blocks that some providers (e.g., llama.cpp) append to the final chunk.
+// ChatStreamChunk is the canonical streamed delta payload. Timings is llama.cpp's timings object.
+// llama.cpp sends it directly. vLLM builds it from usage and metrics. Ollama builds it from prompt and eval durations.
 type ChatStreamChunk struct {
 	ID                string             `json:"id"`
 	Object            string             `json:"object"`
@@ -146,6 +165,32 @@ type Usage struct {
 	TotalTokens             int             `json:"total_tokens"`
 	PromptTokensDetails     json.RawMessage `json:"prompt_tokens_details,omitempty"`
 	CompletionTokensDetails json.RawMessage `json:"completion_tokens_details,omitempty"`
+}
+
+func cachedTokensJSON(n int) json.RawMessage {
+	if n <= 0 {
+		return nil
+	}
+	b, err := json.Marshal(struct {
+		CachedTokens int `json:"cached_tokens"`
+	}{n})
+	if err != nil {
+		return nil
+	}
+	return b
+}
+
+func reasoningTokensJSON(n int) json.RawMessage {
+	if n <= 0 {
+		return nil
+	}
+	b, err := json.Marshal(struct {
+		ReasoningTokens int `json:"reasoning_tokens"`
+	}{n})
+	if err != nil {
+		return nil
+	}
+	return b
 }
 
 // ModelInfo describes a single model exposed by a backend in the /v1/models listing. Meta is an opaque JSON

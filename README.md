@@ -8,11 +8,12 @@ A model-aware, OpenAI-compatible reverse proxy for pools of local/remote LLM bac
 
 | Schema      | Description                                                                                                                                                                                                                                                |
 |-------------|------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| `llamacpp`  | llama.cpp servers (OpenAI-compatible wire format, `/health` probe). Also works for **vLLM**, which exposes an OpenAI-compatible server with the same `/health` probe.                                                                                      |
+| `llamacpp`  | llama.cpp servers (OpenAI-compatible wire format, `/health` probe).                                                                                                                                                                                        |
 | `openai`    | OpenAI API and OpenAI-compatible providers                                                                                                                                                                                                                 |
-| `anthropic` | Anthropic Messages API (`/v1/messages`)                                                                                                                                                                                                                    |
-| `google`    | Google Gemini API                                                                                                                                                                                                                                          |
-| `ollama`    | Native Ollama API (`/api/chat`, `/api/embed`, `/api/tags`) with NDJSON streaming. Supports `chat_completions` and `embeddings`. `rerank` is unsupported. Ollama also exposes an OpenAI-compatible `/v1/*` shim, for which you can use the `openai` schema. |
+| `vllm`      | vLLM servers. Chat responses map `reasoning` to `reasoning_content`, and build a llama.cpp `timings` object from `usage` and `metrics`. Health probe is `/health`.                                                                                        |
+| `anthropic` | Anthropic Messages API (`/v1/messages`). Thinking blocks become `reasoning_content`. Cache reads become `cached_tokens`, and cache read plus cache creation are included in `prompt_tokens`.                                                                |
+| `google`    | Google Gemini API. Thought parts become `reasoning_content`. `thoughtsTokenCount` and `cachedContentTokenCount` become `reasoning_tokens` and `cached_tokens`.                                                                                             |
+| `ollama`    | Native Ollama API (`/api/chat`, `/api/embed`, `/api/tags`) with NDJSON streaming. `thinking` becomes `reasoning_content`. Prompt and eval durations become a llama.cpp `timings` object. Supports `chat_completions` and `embeddings`. `rerank` is unsupported. The OpenAI-compatible `/v1/*` shim can use the `openai` schema. |
 
 ## Supported Endpoints
 
@@ -47,7 +48,7 @@ log:
 pools:
   - model: 'qwen3.5-122b'
     endpoint: 'chat_completions' # chat_completions, embeddings, rerank, infill (infill requires schema: llamacpp)
-    schema: 'llamacpp' # anthropic, google, openai, llamacpp, ollama
+    schema: 'llamacpp' # anthropic, google, openai, llamacpp, ollama, vllm
     instances:
       - url: 'http://192.0.2.11:8080'
         api_key: 'abcdefabcdefabcdefabcdef'
@@ -64,7 +65,7 @@ pools:
 
   - model: 'nemotron-embed-1b-v2'
     endpoint: 'embeddings' # chat_completions, embeddings, rerank, infill (infill requires schema: llamacpp)
-    schema: 'llamacpp' # anthropic, google, openai, llamacpp, ollama
+    schema: 'llamacpp' # anthropic, google, openai, llamacpp, ollama, vllm
     instances:
       - url: 'http://192.0.2.13:8080'
         api_key: 'fedcbafedcbafedcbafedcba'
