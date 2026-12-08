@@ -21,9 +21,22 @@ func (*GoogleTranslator) Name() string { return "google" }
 // HealthPath returns the Gemini /v1beta/models listing as a liveness probe.
 func (*GoogleTranslator) HealthPath() string { return "/v1beta/models" }
 
+type geminiFunctionCall struct {
+	Name string          `json:"name"`
+	Args json.RawMessage `json:"args,omitempty"`
+}
+
+type geminiFunctionResponse struct {
+	Name     string          `json:"name"`
+	Response json.RawMessage `json:"response"`
+}
+
 type geminiPart struct {
-	Text    string `json:"text,omitempty"`
-	Thought bool   `json:"thought,omitempty"`
+	Text             string                  `json:"text,omitempty"`
+	Thought          bool                    `json:"thought,omitempty"`
+	ThoughtSignature string                  `json:"thoughtSignature,omitempty"`
+	FunctionCall     *geminiFunctionCall     `json:"functionCall,omitempty"`
+	FunctionResponse *geminiFunctionResponse `json:"functionResponse,omitempty"`
 }
 
 type geminiContent struct {
@@ -38,10 +51,31 @@ type geminiGenerationConfig struct {
 	StopSequences   []string `json:"stopSequences,omitempty"`
 }
 
+type geminiFunctionDecl struct {
+	Name        string          `json:"name"`
+	Description string          `json:"description,omitempty"`
+	Parameters  json.RawMessage `json:"parameters,omitempty"`
+}
+
+type geminiTool struct {
+	FunctionDeclarations []geminiFunctionDecl `json:"functionDeclarations"`
+}
+
+type geminiToolConfig struct {
+	FunctionCallingConfig geminiFunctionCallingConfig `json:"functionCallingConfig"`
+}
+
+type geminiFunctionCallingConfig struct {
+	Mode                 string   `json:"mode"`
+	AllowedFunctionNames []string `json:"allowedFunctionNames,omitempty"`
+}
+
 type geminiRequest struct {
 	Contents          []geminiContent         `json:"contents"`
 	SystemInstruction *geminiContent          `json:"systemInstruction,omitempty"`
 	GenerationConfig  *geminiGenerationConfig `json:"generationConfig,omitempty"`
+	Tools             []geminiTool            `json:"tools,omitempty"`
+	ToolConfig        *geminiToolConfig       `json:"toolConfig,omitempty"`
 }
 
 type geminiResponseCandidate struct {
@@ -94,24 +128,50 @@ func (*GoogleTranslator) ChatBackendRequest(req *ChatRequest) (*BackendRequest, 
 	if stops, err := decodeStringOrArray(req.Stop); err == nil {
 		gr.GenerationConfig.StopSequences = stops
 	}
+	tools, err := geminiTools(req.Tools)
+	if err != nil {
+		return nil, err
+	}
+	gr.Tools = tools
+	cfg, err := geminiCallingConfig(req.ToolChoice)
+	if err != nil {
+		return nil, err
+	}
+	gr.ToolConfig = cfg
+	names := map[string]string{}
 	for _, m := range req.Messages {
-		text, err := messageContentToText(m.Content)
-		if err != nil {
-			return nil, err
-		}
 		switch m.Role {
 		case "system":
+			text, err := messageContentToText(m.Content)
+			if err != nil {
+				return nil, err
+			}
 			if gr.SystemInstruction == nil {
 				gr.SystemInstruction = &geminiContent{Parts: []geminiPart{{Text: text}}}
 			} else {
 				gr.SystemInstruction.Parts = append(gr.SystemInstruction.Parts, geminiPart{Text: text})
 			}
 		case "user":
+			text, err := messageContentToText(m.Content)
+			if err != nil {
+				return nil, err
+			}
 			gr.Contents = append(gr.Contents, geminiContent{Role: "user", Parts: []geminiPart{{Text: text}}})
 		case "assistant":
-			gr.Contents = append(gr.Contents, geminiContent{Role: "model", Parts: []geminiPart{{Text: text}}})
+			parts, err := geminiModelParts(m)
+			if err != nil {
+				return nil, err
+			}
+			gr.Contents = append(gr.Contents, geminiContent{Role: "model", Parts: parts})
+			if err := rememberToolNames(m, names); err != nil {
+				return nil, err
+			}
 		case "tool":
-			gr.Contents = append(gr.Contents, geminiContent{Role: "user", Parts: []geminiPart{{Text: text}}})
+			part, err := geminiToolResultPart(m, names)
+			if err != nil {
+				return nil, err
+			}
+			appendGeminiToolResult(&gr.Contents, part)
 		}
 	}
 	body, err := json.Marshal(gr)
@@ -144,23 +204,11 @@ func (*GoogleTranslator) ChatResponseFromBytes(body []byte) (*ChatResponse, erro
 		Usage:   g.UsageMetadata.canonical(),
 	}
 	for i, c := range g.Candidates {
-		var text, thinking strings.Builder
-		for _, p := range c.Content.Parts {
-			if p.Thought {
-				thinking.WriteString(p.Text)
-			} else {
-				text.WriteString(p.Text)
-			}
-		}
-		contentBytes, _ := json.Marshal(text.String())
+		msg, finish := geminiAssistant(c)
 		resp.Choices = append(resp.Choices, ChatChoice{
-			Index: i,
-			Message: Message{
-				Role:             "assistant",
-				Content:          contentBytes,
-				ReasoningContent: thinking.String(),
-			},
-			FinishReason: geminiFinishReason(c.FinishReason),
+			Index:        i,
+			Message:      msg,
+			FinishReason: finish,
 		})
 	}
 	return resp, nil
@@ -264,6 +312,181 @@ func (*GoogleTranslator) ModelsResponseFromBytes(body []byte) ([]ModelInfo, erro
 	return out, nil
 }
 
+func geminiTools(raw json.RawMessage) ([]geminiTool, error) {
+	defs, err := parseOpenAITools(raw)
+	if err != nil {
+		return nil, err
+	}
+	if len(defs) == 0 {
+		return nil, nil
+	}
+	decls := make([]geminiFunctionDecl, len(defs))
+	for i, def := range defs {
+		decls[i] = geminiFunctionDecl{Name: def.Name, Description: def.Description, Parameters: def.Parameters}
+	}
+	return []geminiTool{{FunctionDeclarations: decls}}, nil
+}
+
+func geminiCallingConfig(raw json.RawMessage) (*geminiToolConfig, error) {
+	choice, ok, err := parseToolChoice(raw)
+	if err != nil || !ok {
+		return nil, err
+	}
+	cfg := &geminiToolConfig{}
+	switch choice.Kind {
+	case "auto":
+		cfg.FunctionCallingConfig.Mode = "AUTO"
+	case "none":
+		cfg.FunctionCallingConfig.Mode = "NONE"
+	case "required":
+		cfg.FunctionCallingConfig.Mode = "ANY"
+	default:
+		cfg.FunctionCallingConfig.Mode = "ANY"
+		cfg.FunctionCallingConfig.AllowedFunctionNames = []string{choice.Name}
+	}
+	return cfg, nil
+}
+
+func geminiModelParts(m Message) ([]geminiPart, error) {
+	st := decodeGoogleState(m.ProviderState)
+	var parts []geminiPart
+	if st.ThoughtSignature != "" {
+		parts = append(parts, geminiPart{Text: st.Thought, Thought: true, ThoughtSignature: st.ThoughtSignature})
+	}
+	text, err := messageContentToText(m.Content)
+	if err != nil {
+		return nil, err
+	}
+	calls, err := parseOpenAIToolCalls(m.ToolCalls)
+	if err != nil {
+		return nil, err
+	}
+	if text != "" || (len(parts) == 0 && len(calls) == 0) {
+		parts = append(parts, geminiPart{Text: text})
+	}
+	for i, call := range calls {
+		args, err := argumentsAsObject(call.Arguments)
+		if err != nil {
+			return nil, err
+		}
+		part := geminiPart{FunctionCall: &geminiFunctionCall{Name: call.Name, Args: args}}
+		if i < len(st.Signatures) {
+			part.ThoughtSignature = st.Signatures[i]
+		}
+		parts = append(parts, part)
+	}
+	return parts, nil
+}
+
+func geminiToolResultPart(m Message, names map[string]string) (geminiPart, error) {
+	name := m.Name
+	if name == "" {
+		name = names[m.ToolCallID]
+	}
+	if name == "" {
+		return geminiPart{}, fmt.Errorf("tool result %q: function name not found", m.ToolCallID)
+	}
+	resp, err := toolResultJSON(m.Content)
+	if err != nil {
+		return geminiPart{}, err
+	}
+	return geminiPart{FunctionResponse: &geminiFunctionResponse{Name: name, Response: resp}}, nil
+}
+
+func appendGeminiToolResult(contents *[]geminiContent, part geminiPart) {
+	if n := len(*contents); n > 0 {
+		last := &(*contents)[n-1]
+		if last.Role == "user" && len(last.Parts) > 0 && last.Parts[0].FunctionResponse != nil {
+			last.Parts = append(last.Parts, part)
+			return
+		}
+	}
+	*contents = append(*contents, geminiContent{Role: "user", Parts: []geminiPart{part}})
+}
+
+type googleState struct {
+	Signatures       []string `json:"signatures,omitempty"`
+	Thought          string   `json:"thought,omitempty"`
+	ThoughtSignature string   `json:"thought_signature,omitempty"`
+}
+
+func decodeGoogleState(raw json.RawMessage) googleState {
+	var st googleState
+	if len(raw) == 0 || string(raw) == "null" {
+		return st
+	}
+	_ = json.Unmarshal(raw, &st)
+	return st
+}
+
+func googleProviderState(sigs []string, thought, thoughtSig string) json.RawMessage {
+	st := googleState{Signatures: sigs, ThoughtSignature: thoughtSig}
+	if thoughtSig != "" {
+		st.Thought = thought
+	}
+	if st.ThoughtSignature == "" {
+		signed := false
+		for _, sig := range sigs {
+			if sig != "" {
+				signed = true
+				break
+			}
+		}
+		if !signed {
+			return nil
+		}
+	}
+	b, err := json.Marshal(st)
+	if err != nil {
+		return nil
+	}
+	return b
+}
+
+// geminiAssistant converts one Gemini candidate into a canonical assistant message.
+// A candidate that contains a function call finishes as tool_calls even when Gemini reports STOP.
+func geminiAssistant(c geminiResponseCandidate) (Message, string) {
+	var text, thinking strings.Builder
+	var calls []canonicalToolCall
+	var sigs []string
+	var thoughtSig string
+	for _, p := range c.Content.Parts {
+		switch {
+		case p.FunctionCall != nil:
+			args := "{}"
+			if len(p.FunctionCall.Args) > 0 && string(p.FunctionCall.Args) != "null" {
+				args = string(p.FunctionCall.Args)
+			}
+			calls = append(calls, canonicalToolCall{
+				ID:        toolCallID(len(calls)),
+				Name:      p.FunctionCall.Name,
+				Arguments: args,
+			})
+			sigs = append(sigs, p.ThoughtSignature)
+		case p.Thought:
+			thinking.WriteString(p.Text)
+			if p.ThoughtSignature != "" && thoughtSig == "" {
+				thoughtSig = p.ThoughtSignature
+			}
+		default:
+			text.WriteString(p.Text)
+		}
+	}
+	contentBytes, _ := json.Marshal(text.String())
+	toolCalls, _ := marshalToolCalls(calls)
+	finish := geminiFinishReason(c.FinishReason)
+	if len(calls) > 0 {
+		finish = "tool_calls"
+	}
+	return Message{
+		Role:             "assistant",
+		Content:          contentBytes,
+		ReasoningContent: thinking.String(),
+		ToolCalls:        toolCalls,
+		ProviderState:    googleProviderState(sigs, thinking.String(), thoughtSig),
+	}, finish
+}
+
 func geminiFinishReason(reason string) string {
 	switch reason {
 	case "STOP":
@@ -284,6 +507,11 @@ type googleStreamReader struct {
 	id               string
 	model            string
 	seenRole         bool
+	sawCall          map[int]bool
+	sigs             map[int][]string
+	thought          map[int]string
+	thoughtSig       map[int]string
+	toolSeq          map[int]int
 	promptTokens     int
 	completionTokens int
 	totalTokens      int
@@ -292,6 +520,16 @@ type googleStreamReader struct {
 }
 
 func (r *googleStreamReader) Close() error { return r.body.Close() }
+
+func (r *googleStreamReader) ensureMaps() {
+	if r.sawCall == nil {
+		r.sawCall = map[int]bool{}
+		r.sigs = map[int][]string{}
+		r.thought = map[int]string{}
+		r.thoughtSig = map[int]string{}
+		r.toolSeq = map[int]int{}
+	}
+}
 
 func (r *googleStreamReader) noteUsage(u geminiUsageMetadata) {
 	if u.PromptTokenCount > 0 {
@@ -336,6 +574,7 @@ func (r *googleStreamReader) Next() ([][]byte, bool, error) {
 			r.id = "gemini-" + strings.TrimSpace(g.ModelVersion)
 		}
 		r.noteUsage(g.UsageMetadata)
+		r.ensureMaps()
 		var chunks [][]byte
 		if !r.seenRole {
 			r.seenRole = true
@@ -349,12 +588,33 @@ func (r *googleStreamReader) Next() ([][]byte, bool, error) {
 		for _, c := range g.Candidates {
 			for _, p := range c.Content.Parts {
 				d := Delta{}
-				if p.Thought {
+				switch {
+				case p.FunctionCall != nil:
+					r.sawCall[c.Index] = true
+					idx := r.toolSeq[c.Index]
+					r.toolSeq[c.Index] = idx + 1
+					r.sigs[c.Index] = append(r.sigs[c.Index], p.ThoughtSignature)
+					args := "{}"
+					if len(p.FunctionCall.Args) > 0 && string(p.FunctionCall.Args) != "null" {
+						args = string(p.FunctionCall.Args)
+					}
+					raw, err := marshalToolCalls([]canonicalToolCall{{
+						Index: idx, HasIndex: true, ID: toolCallID(idx), Name: p.FunctionCall.Name, Arguments: args,
+					}})
+					if err != nil {
+						return nil, false, err
+					}
+					d.ToolCalls = raw
+				case p.Thought:
+					r.thought[c.Index] += p.Text
+					if p.ThoughtSignature != "" {
+						r.thoughtSig[c.Index] = p.ThoughtSignature
+					}
 					d.ReasoningContent = p.Text
-				} else {
+				default:
 					d.Content = p.Text
 				}
-				if d.Content == "" && d.ReasoningContent == "" {
+				if d.Content == "" && d.ReasoningContent == "" && len(d.ToolCalls) == 0 {
 					continue
 				}
 				chunk := ChatStreamChunk{
@@ -365,9 +625,17 @@ func (r *googleStreamReader) Next() ([][]byte, bool, error) {
 				chunks = append(chunks, b)
 			}
 			if c.FinishReason != "" {
+				reason := geminiFinishReason(c.FinishReason)
+				if r.sawCall[c.Index] {
+					reason = "tool_calls"
+				}
 				chunk := ChatStreamChunk{
 					ID: r.id, Object: "chat.completion.chunk", Created: r.created, Model: r.model,
-					Choices: []ChatStreamChoice{{Index: c.Index, Delta: Delta{}, FinishReason: geminiFinishReason(c.FinishReason)}},
+					Choices: []ChatStreamChoice{{
+						Index:        c.Index,
+						Delta:        Delta{ProviderState: googleProviderState(r.sigs[c.Index], r.thought[c.Index], r.thoughtSig[c.Index])},
+						FinishReason: reason,
+					}},
 				}
 				b, _ := json.Marshal(chunk)
 				chunks = append(chunks, b)

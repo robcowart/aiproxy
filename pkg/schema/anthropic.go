@@ -26,20 +26,40 @@ type anthropicMessage struct {
 }
 
 type anthropicPart struct {
-	Type     string `json:"type"`
-	Text     string `json:"text,omitempty"`
-	Thinking string `json:"thinking,omitempty"`
+	Type      string          `json:"type"`
+	Text      string          `json:"text,omitempty"`
+	Thinking  string          `json:"thinking,omitempty"`
+	Signature string          `json:"signature,omitempty"`
+	Data      string          `json:"data,omitempty"`
+	ID        string          `json:"id,omitempty"`
+	Name      string          `json:"name,omitempty"`
+	Input     json.RawMessage `json:"input,omitempty"`
+	ToolUseID string          `json:"tool_use_id,omitempty"`
+	Content   json.RawMessage `json:"content,omitempty"`
+}
+
+type anthropicTool struct {
+	Name        string          `json:"name"`
+	Description string          `json:"description,omitempty"`
+	InputSchema json.RawMessage `json:"input_schema"`
+}
+
+type anthropicToolChoice struct {
+	Type string `json:"type"`
+	Name string `json:"name,omitempty"`
 }
 
 type anthropicRequest struct {
-	Model       string             `json:"model"`
-	Messages    []anthropicMessage `json:"messages"`
-	System      string             `json:"system,omitempty"`
-	MaxTokens   int                `json:"max_tokens"`
-	Temperature *float64           `json:"temperature,omitempty"`
-	TopP        *float64           `json:"top_p,omitempty"`
-	Stream      bool               `json:"stream,omitempty"`
-	StopSeq     []string           `json:"stop_sequences,omitempty"`
+	Model       string               `json:"model"`
+	Messages    []anthropicMessage   `json:"messages"`
+	System      string               `json:"system,omitempty"`
+	MaxTokens   int                  `json:"max_tokens"`
+	Temperature *float64             `json:"temperature,omitempty"`
+	TopP        *float64             `json:"top_p,omitempty"`
+	Stream      bool                 `json:"stream,omitempty"`
+	StopSeq     []string             `json:"stop_sequences,omitempty"`
+	Tools       []anthropicTool      `json:"tools,omitempty"`
+	ToolChoice  *anthropicToolChoice `json:"tool_choice,omitempty"`
 }
 
 type anthropicResponse struct {
@@ -89,28 +109,18 @@ func (*AnthropicTranslator) ChatBackendRequest(req *ChatRequest) (*BackendReques
 	if stops, err := decodeStringOrArray(req.Stop); err == nil {
 		a.StopSeq = stops
 	}
-	for _, m := range req.Messages {
-		text, err := messageContentToText(m.Content)
-		if err != nil {
-			return nil, err
-		}
-		switch m.Role {
-		case "system":
-			if a.System != "" {
-				a.System += "\n\n"
-			}
-			a.System += text
-		case "user", "assistant":
-			a.Messages = append(a.Messages, anthropicMessage{
-				Role:    m.Role,
-				Content: []anthropicPart{{Type: "text", Text: text}},
-			})
-		case "tool":
-			a.Messages = append(a.Messages, anthropicMessage{
-				Role:    "user",
-				Content: []anthropicPart{{Type: "text", Text: text}},
-			})
-		}
+	tools, err := anthropicTools(req.Tools)
+	if err != nil {
+		return nil, err
+	}
+	a.Tools = tools
+	choice, err := anthropicChoice(req.ToolChoice)
+	if err != nil {
+		return nil, err
+	}
+	a.ToolChoice = choice
+	if err := appendAnthropicMessages(&a, req.Messages); err != nil {
+		return nil, err
 	}
 	body, err := json.Marshal(a)
 	if err != nil {
@@ -132,16 +142,16 @@ func (*AnthropicTranslator) ChatResponseFromBytes(body []byte) (*ChatResponse, e
 	if err := json.Unmarshal(body, &a); err != nil {
 		return nil, fmt.Errorf("parse anthropic response: %w", err)
 	}
-	var text, thinking strings.Builder
-	for _, p := range a.Content {
-		switch p.Type {
-		case "text":
-			text.WriteString(p.Text)
-		case "thinking":
-			thinking.WriteString(p.Thinking)
-		}
+	text, thinking, calls, state := anthropicAssistant(a.Content)
+	contentBytes, _ := json.Marshal(text)
+	toolCalls, err := marshalToolCalls(calls)
+	if err != nil {
+		return nil, err
 	}
-	contentBytes, _ := json.Marshal(text.String())
+	finish := anthropicFinishReason(a.StopReason)
+	if len(calls) > 0 {
+		finish = "tool_calls"
+	}
 	return &ChatResponse{
 		ID:      a.ID,
 		Object:  "chat.completion",
@@ -152,9 +162,11 @@ func (*AnthropicTranslator) ChatResponseFromBytes(body []byte) (*ChatResponse, e
 			Message: Message{
 				Role:             "assistant",
 				Content:          contentBytes,
-				ReasoningContent: thinking.String(),
+				ReasoningContent: thinking,
+				ToolCalls:        toolCalls,
+				ProviderState:    state,
 			},
-			FinishReason: anthropicFinishReason(a.StopReason),
+			FinishReason: finish,
 		}},
 		Usage: a.Usage.canonical(),
 	}, nil
@@ -285,6 +297,10 @@ type anthropicStreamReader struct {
 	model               string
 	created             int64
 	idxMap              map[int]string
+	toolIndex           map[int]int
+	nextTool            int
+	thinking            []anthropicPart
+	curThinking         *anthropicPart
 	inputTokens         int
 	outputTokens        int
 	cacheReadTokens     int
@@ -296,6 +312,9 @@ func (r *anthropicStreamReader) Close() error { return r.body.Close() }
 func (r *anthropicStreamReader) Next() ([][]byte, bool, error) {
 	if r.idxMap == nil {
 		r.idxMap = make(map[int]string)
+	}
+	if r.toolIndex == nil {
+		r.toolIndex = make(map[int]int)
 	}
 	for {
 		ev, err := r.sse.Next()
@@ -374,24 +393,48 @@ func (r *anthropicStreamReader) handleEvent(event string, data []byte) (ChatStre
 
 	case "content_block_start":
 		var b struct {
-			Index        int `json:"index"`
-			ContentBlock struct {
-				Type string `json:"type"`
-			} `json:"content_block"`
+			Index        int           `json:"index"`
+			ContentBlock anthropicPart `json:"content_block"`
 		}
 		if err := json.Unmarshal(data, &b); err != nil {
 			return ChatStreamChunk{}, false, false, err
 		}
 		r.idxMap[b.Index] = b.ContentBlock.Type
-		return ChatStreamChunk{}, false, false, nil
+		switch b.ContentBlock.Type {
+		case "thinking":
+			r.curThinking = &anthropicPart{Type: "thinking", Thinking: b.ContentBlock.Thinking, Signature: b.ContentBlock.Signature}
+			return ChatStreamChunk{}, false, false, nil
+		case "redacted_thinking":
+			r.thinking = append(r.thinking, anthropicPart{Type: "redacted_thinking", Data: b.ContentBlock.Data})
+			return ChatStreamChunk{}, false, false, nil
+		case "tool_use":
+			idx := r.nextTool
+			r.toolIndex[b.Index] = idx
+			r.nextTool++
+			id := b.ContentBlock.ID
+			if id == "" {
+				id = toolCallID(idx)
+			}
+			raw, err := marshalToolCalls([]canonicalToolCall{{
+				Index: idx, HasIndex: true, ID: id, Name: b.ContentBlock.Name,
+			}})
+			if err != nil {
+				return ChatStreamChunk{}, false, false, err
+			}
+			return r.baseChunk(Delta{ToolCalls: raw}, ""), true, false, nil
+		default:
+			return ChatStreamChunk{}, false, false, nil
+		}
 
 	case "content_block_delta":
 		var b struct {
 			Index int `json:"index"`
 			Delta struct {
-				Type     string `json:"type"`
-				Text     string `json:"text"`
-				Thinking string `json:"thinking"`
+				Type        string `json:"type"`
+				Text        string `json:"text"`
+				Thinking    string `json:"thinking"`
+				PartialJSON string `json:"partial_json"`
+				Signature   string `json:"signature"`
 			} `json:"delta"`
 		}
 		if err := json.Unmarshal(data, &b); err != nil {
@@ -402,11 +445,39 @@ func (r *anthropicStreamReader) handleEvent(event string, data []byte) (ChatStre
 		case "text_delta":
 			delta.Content = b.Delta.Text
 		case "thinking_delta":
+			if r.curThinking == nil {
+				r.curThinking = &anthropicPart{Type: "thinking"}
+			}
+			r.curThinking.Thinking += b.Delta.Thinking
 			delta.ReasoningContent = b.Delta.Thinking
+		case "signature_delta":
+			if r.curThinking == nil {
+				r.curThinking = &anthropicPart{Type: "thinking"}
+			}
+			r.curThinking.Signature += b.Delta.Signature
+			return ChatStreamChunk{}, false, false, nil
+		case "input_json_delta":
+			idx, ok := r.toolIndex[b.Index]
+			if !ok {
+				idx = r.nextTool
+				r.toolIndex[b.Index] = idx
+				r.nextTool++
+			}
+			raw, err := marshalToolCalls([]canonicalToolCall{{
+				Index: idx, HasIndex: true, Arguments: b.Delta.PartialJSON,
+			}})
+			if err != nil {
+				return ChatStreamChunk{}, false, false, err
+			}
+			delta.ToolCalls = raw
 		default:
 			return ChatStreamChunk{}, false, false, nil
 		}
 		return r.baseChunk(delta, ""), true, false, nil
+
+	case "content_block_stop":
+		r.flushThinking()
+		return ChatStreamChunk{}, false, false, nil
 
 	case "message_delta":
 		var m struct {
@@ -419,10 +490,15 @@ func (r *anthropicStreamReader) handleEvent(event string, data []byte) (ChatStre
 			return ChatStreamChunk{}, false, false, err
 		}
 		r.noteUsage(m.Usage)
-		if m.Delta.StopReason == "" {
+		if m.Delta.StopReason == "" && r.nextTool == 0 && len(r.thinking) == 0 {
 			return ChatStreamChunk{}, false, false, nil
 		}
-		return r.baseChunk(Delta{}, anthropicFinishReason(m.Delta.StopReason)), true, false, nil
+		r.flushThinking()
+		finish := anthropicFinishReason(m.Delta.StopReason)
+		if r.nextTool > 0 {
+			finish = "tool_calls"
+		}
+		return r.baseChunk(Delta{ProviderState: anthropicProviderState(r.thinking)}, finish), true, false, nil
 
 	case "message_stop":
 		return ChatStreamChunk{}, false, true, nil
@@ -459,4 +535,194 @@ func (r *anthropicStreamReader) baseChunk(d Delta, finish string) ChatStreamChun
 			FinishReason: finish,
 		}},
 	}
+}
+
+func (r *anthropicStreamReader) flushThinking() {
+	if r.curThinking == nil {
+		return
+	}
+	if r.curThinking.Signature != "" {
+		r.thinking = append(r.thinking, *r.curThinking)
+	}
+	r.curThinking = nil
+}
+
+func anthropicTools(raw json.RawMessage) ([]anthropicTool, error) {
+	defs, err := parseOpenAITools(raw)
+	if err != nil {
+		return nil, err
+	}
+	if len(defs) == 0 {
+		return nil, nil
+	}
+	out := make([]anthropicTool, len(defs))
+	for i, def := range defs {
+		out[i] = anthropicTool{Name: def.Name, Description: def.Description, InputSchema: def.Parameters}
+	}
+	return out, nil
+}
+
+func anthropicChoice(raw json.RawMessage) (*anthropicToolChoice, error) {
+	choice, ok, err := parseToolChoice(raw)
+	if err != nil || !ok {
+		return nil, err
+	}
+	switch choice.Kind {
+	case "auto":
+		return &anthropicToolChoice{Type: "auto"}, nil
+	case "none":
+		return &anthropicToolChoice{Type: "none"}, nil
+	case "required":
+		return &anthropicToolChoice{Type: "any"}, nil
+	default:
+		return &anthropicToolChoice{Type: "tool", Name: choice.Name}, nil
+	}
+}
+
+func appendAnthropicMessages(a *anthropicRequest, messages []Message) error {
+	for _, m := range messages {
+		text, err := messageContentToText(m.Content)
+		if err != nil && m.Role != "tool" {
+			return err
+		}
+		switch m.Role {
+		case "system":
+			if a.System != "" {
+				a.System += "\n\n"
+			}
+			a.System += text
+		case "user":
+			a.Messages = append(a.Messages, anthropicMessage{
+				Role:    "user",
+				Content: []anthropicPart{{Type: "text", Text: text}},
+			})
+		case "assistant":
+			parts, err := anthropicPartsFromMessage(m)
+			if err != nil {
+				return err
+			}
+			a.Messages = append(a.Messages, anthropicMessage{Role: "assistant", Content: parts})
+		case "tool":
+			result, err := toolResultText(m.Content)
+			if err != nil {
+				return err
+			}
+			content, err := json.Marshal(result)
+			if err != nil {
+				return err
+			}
+			part := anthropicPart{Type: "tool_result", ToolUseID: m.ToolCallID, Content: content}
+			if n := len(a.Messages); n > 0 && anthropicToolResultMessage(a.Messages[n-1]) {
+				a.Messages[n-1].Content = append(a.Messages[n-1].Content, part)
+				continue
+			}
+			a.Messages = append(a.Messages, anthropicMessage{Role: "user", Content: []anthropicPart{part}})
+		}
+	}
+	return nil
+}
+
+func anthropicToolResultMessage(m anthropicMessage) bool {
+	if m.Role != "user" || len(m.Content) == 0 {
+		return false
+	}
+	for _, p := range m.Content {
+		if p.Type != "tool_result" {
+			return false
+		}
+	}
+	return true
+}
+
+func anthropicPartsFromMessage(m Message) ([]anthropicPart, error) {
+	var parts []anthropicPart
+	if blocks := anthropicThinkingFromState(m.ProviderState); len(blocks) > 0 {
+		parts = append(parts, blocks...)
+	}
+	text, err := messageContentToText(m.Content)
+	if err != nil {
+		return nil, err
+	}
+	calls, err := parseOpenAIToolCalls(m.ToolCalls)
+	if err != nil {
+		return nil, err
+	}
+	if text != "" || (len(parts) == 0 && len(calls) == 0) {
+		parts = append(parts, anthropicPart{Type: "text", Text: text})
+	}
+	for i, call := range calls {
+		input, err := argumentsAsObject(call.Arguments)
+		if err != nil {
+			return nil, err
+		}
+		id := call.ID
+		if id == "" {
+			id = toolCallID(i)
+		}
+		parts = append(parts, anthropicPart{Type: "tool_use", ID: id, Name: call.Name, Input: input})
+	}
+	return parts, nil
+}
+
+func anthropicThinkingFromState(raw json.RawMessage) []anthropicPart {
+	if len(raw) == 0 || string(raw) == "null" {
+		return nil
+	}
+	var st struct {
+		Thinking []anthropicPart `json:"thinking"`
+	}
+	if err := json.Unmarshal(raw, &st); err != nil {
+		return nil
+	}
+	out := make([]anthropicPart, 0, len(st.Thinking))
+	for _, p := range st.Thinking {
+		switch p.Type {
+		case "thinking", "redacted_thinking":
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+// anthropicAssistant splits Anthropic content blocks into canonical text, reasoning, tool calls, and signed thinking state.
+func anthropicAssistant(content []anthropicPart) (text, thinking string, calls []canonicalToolCall, state json.RawMessage) {
+	var signed []anthropicPart
+	var buf, thought strings.Builder
+	for _, p := range content {
+		switch p.Type {
+		case "text":
+			buf.WriteString(p.Text)
+		case "thinking":
+			thought.WriteString(p.Thinking)
+			if p.Signature != "" {
+				signed = append(signed, anthropicPart{Type: "thinking", Thinking: p.Thinking, Signature: p.Signature})
+			}
+		case "redacted_thinking":
+			signed = append(signed, anthropicPart{Type: "redacted_thinking", Data: p.Data})
+		case "tool_use":
+			args := "{}"
+			if len(p.Input) > 0 && string(p.Input) != "null" {
+				args = string(p.Input)
+			}
+			id := p.ID
+			if id == "" {
+				id = toolCallID(len(calls))
+			}
+			calls = append(calls, canonicalToolCall{ID: id, Name: p.Name, Arguments: args})
+		}
+	}
+	return buf.String(), thought.String(), calls, anthropicProviderState(signed)
+}
+
+func anthropicProviderState(blocks []anthropicPart) json.RawMessage {
+	if len(blocks) == 0 {
+		return nil
+	}
+	b, err := json.Marshal(struct {
+		Thinking []anthropicPart `json:"thinking"`
+	}{blocks})
+	if err != nil {
+		return nil
+	}
+	return b
 }

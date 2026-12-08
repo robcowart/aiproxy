@@ -175,6 +175,50 @@ func TestOllamaTranslator_ChatResponseFromBytes_ToolCalls(t *testing.T) {
 	assert.Equal(t, "function", tcs[0].Type)
 	assert.Equal(t, "get_weather", tcs[0].Function.Name)
 	assert.JSONEq(t, `{"city":"Paris"}`, tcs[0].Function.Arguments)
+	assert.Equal(t, "tool_calls", resp.Choices[0].FinishReason)
+	assert.Contains(t, string(resp.Choices[0].Message.ToolCalls), `"id":"call_0"`)
+	assert.NotContains(t, string(resp.Choices[0].Message.ToolCalls), `"index"`)
+}
+
+func TestOllamaTranslator_ToolResultUsesFunctionName(t *testing.T) {
+	tr := &OllamaTranslator{}
+	req := &ChatRequest{
+		Model: "llama3.2",
+		Messages: []Message{
+			{Role: "assistant", ToolCalls: json.RawMessage(`[{"id":"call_0","type":"function","function":{"name":"get_weather","arguments":"{\"city\":\"Paris\"}"}}]`)},
+			{Role: "tool", ToolCallID: "call_0", Content: json.RawMessage(`"sunny"`)},
+		},
+	}
+	br, err := tr.ChatBackendRequest(req)
+	assert.NoError(t, err)
+	var body ollamaChatRequest
+	assert.NoError(t, json.Unmarshal(br.Body, &body))
+	assert.Equal(t, "get_weather", body.Messages[1].ToolName)
+	assert.Equal(t, "sunny", body.Messages[1].Content)
+}
+
+func TestOllamaTranslator_StreamToolCalls(t *testing.T) {
+	tr := &OllamaTranslator{}
+	nd := `{"model":"llama3.2","created_at":"2025-01-02T03:04:05Z","message":{"role":"assistant","content":"","tool_calls":[{"function":{"name":"get_weather","arguments":{"city":"Paris"}}}]},"done":true,"done_reason":"stop"}
+`
+	r, err := tr.NewChatStreamReader(nopCloser{strings.NewReader(nd)})
+	assert.NoError(t, err)
+	var all [][]byte
+	for {
+		chunks, done, err := r.Next()
+		assert.NoError(t, err)
+		all = append(all, chunks...)
+		if done {
+			break
+		}
+	}
+	joined := ""
+	for _, c := range all {
+		joined += string(c)
+	}
+	assert.Contains(t, joined, `"id":"call_0"`)
+	assert.Contains(t, joined, `"index":0`)
+	assert.Contains(t, joined, `"finish_reason":"tool_calls"`)
 }
 
 func TestOllamaTranslator_StreamNDJSON(t *testing.T) {

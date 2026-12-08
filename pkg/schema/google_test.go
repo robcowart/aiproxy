@@ -38,6 +38,69 @@ func TestGoogleTranslator_ChatResponseThought(t *testing.T) {
 	assert.Equal(t, "stop", resp.Choices[0].FinishReason)
 }
 
+func TestGoogleTranslator_Tools(t *testing.T) {
+	tr := &GoogleTranslator{}
+	req := &ChatRequest{
+		Model:      "gemini-2.0",
+		ToolChoice: json.RawMessage(`{"type":"function","function":{"name":"get_weather"}}`),
+		Tools:      json.RawMessage(`[{"type":"function","function":{"name":"get_weather","description":"Weather","parameters":{"type":"object"}}}]`),
+		Messages: []Message{
+			{Role: "user", Content: json.RawMessage(`"weather?"`)},
+			{Role: "assistant", ToolCalls: json.RawMessage(`[{"id":"call_0","type":"function","function":{"name":"get_weather","arguments":"{\"city\":\"Paris\"}"}}]`)},
+			{Role: "tool", ToolCallID: "call_0", Content: json.RawMessage(`"sunny"`)},
+			{Role: "tool", ToolCallID: "call_0", Content: json.RawMessage(`{"ok":true}`)},
+		},
+	}
+	br, err := tr.ChatBackendRequest(req)
+	assert.NoError(t, err)
+	var body geminiRequest
+	assert.NoError(t, json.Unmarshal(br.Body, &body))
+	assert.Equal(t, "ANY", body.ToolConfig.FunctionCallingConfig.Mode)
+	assert.Equal(t, []string{"get_weather"}, body.ToolConfig.FunctionCallingConfig.AllowedFunctionNames)
+	assert.Equal(t, "get_weather", body.Tools[0].FunctionDeclarations[0].Name)
+	assert.Equal(t, "get_weather", body.Contents[1].Parts[0].FunctionCall.Name)
+	assert.JSONEq(t, `{"city":"Paris"}`, string(body.Contents[1].Parts[0].FunctionCall.Args))
+	assert.Len(t, body.Contents, 3)
+	assert.Equal(t, "get_weather", body.Contents[2].Parts[0].FunctionResponse.Name)
+	assert.JSONEq(t, `{"result":"sunny"}`, string(body.Contents[2].Parts[0].FunctionResponse.Response))
+	assert.JSONEq(t, `{"ok":true}`, string(body.Contents[2].Parts[1].FunctionResponse.Response))
+
+	respBody := []byte(`{"candidates":[{"content":{"parts":[{"text":"hmm","thought":true,"thoughtSignature":"tsig"},{"functionCall":{"name":"get_weather","args":{"city":"Paris"}},"thoughtSignature":"csig"}]},"finishReason":"STOP","index":0}],"modelVersion":"gemini-2.0"}`)
+	resp, err := tr.ChatResponseFromBytes(respBody)
+	assert.NoError(t, err)
+	assert.Equal(t, "tool_calls", resp.Choices[0].FinishReason)
+	assert.Equal(t, "hmm", resp.Choices[0].Message.ReasoningContent)
+	assert.Contains(t, string(resp.Choices[0].Message.ToolCalls), `"id":"call_0"`)
+	assert.Contains(t, string(resp.Choices[0].Message.ProviderState), `"csig"`)
+	assert.Contains(t, string(resp.Choices[0].Message.ProviderState), `"tsig"`)
+
+	replay := &ChatRequest{Model: "gemini-2.0", Messages: []Message{resp.Choices[0].Message}}
+	br, err = tr.ChatBackendRequest(replay)
+	assert.NoError(t, err)
+	assert.Contains(t, string(br.Body), `"thoughtSignature":"csig"`)
+	assert.Contains(t, string(br.Body), `"thoughtSignature":"tsig"`)
+
+	sse := "data: {\"candidates\":[{\"content\":{\"parts\":[{\"functionCall\":{\"name\":\"get_weather\",\"args\":{\"city\":\"Paris\"}}}]},\"finishReason\":\"STOP\",\"index\":0}],\"modelVersion\":\"gemini-2.0\"}\n\n"
+	rd, err := tr.NewChatStreamReader(nopCloser{strings.NewReader(sse)})
+	assert.NoError(t, err)
+	var all [][]byte
+	for {
+		chunks, done, err := rd.Next()
+		assert.NoError(t, err)
+		all = append(all, chunks...)
+		if done {
+			break
+		}
+	}
+	joined := ""
+	for _, c := range all {
+		joined += string(c)
+	}
+	assert.Contains(t, joined, `"name":"get_weather"`)
+	assert.Contains(t, joined, `"index":0`)
+	assert.Contains(t, joined, `"finish_reason":"tool_calls"`)
+}
+
 func TestGoogleTranslator_Embeddings(t *testing.T) {
 	tr := &GoogleTranslator{}
 	req := &EmbeddingsRequest{Model: "text-embedding", Input: json.RawMessage(`["a","b"]`)}

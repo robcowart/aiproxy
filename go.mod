@@ -1,6 +1,6 @@
 module github.com/robcowart/aiproxy
 
-go 1.25.7
+go 1.27.4
 
 require (
 	github.com/knadh/koanf/parsers/yaml v1.1.0

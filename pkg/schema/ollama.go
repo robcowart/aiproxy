@@ -107,12 +107,16 @@ func (*OllamaTranslator) ChatBackendRequest(req *ChatRequest) (*BackendRequest, 
 		o.Think = &tr
 	}
 
+	names := map[string]string{}
 	for _, m := range req.Messages {
-		om, err := ollamaMessageFromCanonical(m)
+		om, err := ollamaMessageFromCanonical(m, names)
 		if err != nil {
 			return nil, err
 		}
 		o.Messages = append(o.Messages, om)
+		if err := rememberToolNames(m, names); err != nil {
+			return nil, err
+		}
 	}
 
 	body, err := json.Marshal(o)
@@ -133,6 +137,10 @@ func (*OllamaTranslator) ChatResponseFromBytes(body []byte) (*ChatResponse, erro
 		return nil, fmt.Errorf("parse ollama response: %w", err)
 	}
 	contentBytes, _ := json.Marshal(o.Message.Content)
+	toolCalls, err := ollamaToolCallsToOpenAI(o.Message.ToolCalls, false)
+	if err != nil {
+		return nil, err
+	}
 	resp := &ChatResponse{
 		ID:      ollamaResponseID(o.CreatedAt, o.Model),
 		Object:  "chat.completion",
@@ -144,9 +152,9 @@ func (*OllamaTranslator) ChatResponseFromBytes(body []byte) (*ChatResponse, erro
 				Role:             ollamaMessageRole(o.Message.Role),
 				Content:          contentBytes,
 				ReasoningContent: o.Message.Thinking,
-				ToolCalls:        ollamaToolCallsToOpenAI(o.Message.ToolCalls),
+				ToolCalls:        toolCalls,
 			},
-			FinishReason: ollamaFinishReason(o.DoneReason),
+			FinishReason: ollamaFinishReason(o.DoneReason, len(o.Message.ToolCalls) > 0),
 		}},
 	}
 	if o.PromptEvalCount > 0 || o.EvalCount > 0 {
@@ -281,6 +289,7 @@ type ollamaStreamReader struct {
 	id               string
 	model            string
 	seenRole         bool
+	sawTools         bool
 	promptTokens     int
 	completionTokens int
 	promptNs         int64
@@ -334,10 +343,17 @@ func (r *ollamaStreamReader) Next() ([][]byte, bool, error) {
 			chunks = append(chunks, b)
 		}
 
+		toolCalls, err := ollamaToolCallsToOpenAI(o.Message.ToolCalls, true)
+		if err != nil {
+			return nil, false, err
+		}
+		if len(toolCalls) > 0 {
+			r.sawTools = true
+		}
 		delta := Delta{
 			Content:          o.Message.Content,
 			ReasoningContent: o.Message.Thinking,
-			ToolCalls:        ollamaToolCallsToOpenAI(o.Message.ToolCalls),
+			ToolCalls:        toolCalls,
 		}
 		if delta.Content != "" || delta.ReasoningContent != "" || len(delta.ToolCalls) > 0 {
 			chunk := r.baseChunk(delta, "")
@@ -348,7 +364,7 @@ func (r *ollamaStreamReader) Next() ([][]byte, bool, error) {
 			chunks = append(chunks, b)
 		}
 		if o.Done {
-			finish := ollamaFinishReason(o.DoneReason)
+			finish := ollamaFinishReason(o.DoneReason, r.sawTools)
 			if finish == "" {
 				finish = "stop"
 			}
@@ -429,10 +445,16 @@ func (r *ollamaStreamReader) baseChunk(d Delta, finish string) ChatStreamChunk {
 
 // ollamaMessageFromCanonical translates a canonical Message to Ollama's native shape. Tool-call arguments in OpenAI
 // format are JSON strings; Ollama expects a JSON object, so we re-parse them best-effort.
-func ollamaMessageFromCanonical(m Message) (ollamaMessage, error) {
+func ollamaMessageFromCanonical(m Message, names map[string]string) (ollamaMessage, error) {
 	text, err := messageContentToText(m.Content)
-	if err != nil {
+	if err != nil && m.Role != "tool" {
 		return ollamaMessage{}, err
+	}
+	if m.Role == "tool" && err != nil {
+		text, err = toolResultText(m.Content)
+		if err != nil {
+			return ollamaMessage{}, err
+		}
 	}
 	om := ollamaMessage{
 		Role:     m.Role,
@@ -440,8 +462,12 @@ func ollamaMessageFromCanonical(m Message) (ollamaMessage, error) {
 		Thinking: m.ReasoningContent,
 		ToolName: m.Name,
 	}
-	if m.Role == "tool" && m.ToolCallID != "" && om.ToolName == "" {
-		om.ToolName = m.ToolCallID
+	if m.Role == "tool" && om.ToolName == "" {
+		if n := names[m.ToolCallID]; n != "" {
+			om.ToolName = n
+		} else {
+			om.ToolName = m.ToolCallID
+		}
 	}
 	if len(m.ToolCalls) > 0 {
 		tcs, err := openAIToolCallsToOllama(m.ToolCalls)
@@ -488,35 +514,24 @@ func openAIToolCallsToOllama(raw json.RawMessage) ([]ollamaToolCall, error) {
 
 // ollamaToolCallsToOpenAI re-serializes Ollama-shaped tool_calls to the OpenAI shape, encoding each function's
 // arguments object as a JSON string. Returns nil when there are no tool calls.
-func ollamaToolCallsToOpenAI(calls []ollamaToolCall) json.RawMessage {
+func ollamaToolCallsToOpenAI(calls []ollamaToolCall, stream bool) (json.RawMessage, error) {
 	if len(calls) == 0 {
-		return nil
+		return nil, nil
 	}
-	type openAIFunction struct {
-		Name      string `json:"name"`
-		Arguments string `json:"arguments"`
-	}
-	type openAIToolCall struct {
-		ID       string         `json:"id,omitempty"`
-		Type     string         `json:"type"`
-		Function openAIFunction `json:"function"`
-	}
-	out := make([]openAIToolCall, 0, len(calls))
-	for _, c := range calls {
+	out := make([]canonicalToolCall, 0, len(calls))
+	for i, c := range calls {
 		args := ""
 		if len(c.Function.Arguments) > 0 {
 			args = string(c.Function.Arguments)
 		}
-		out = append(out, openAIToolCall{
-			Type:     "function",
-			Function: openAIFunction{Name: c.Function.Name, Arguments: args},
-		})
+		tc := canonicalToolCall{ID: toolCallID(i), Name: c.Function.Name, Arguments: args}
+		if stream {
+			tc.Index = i
+			tc.HasIndex = true
+		}
+		out = append(out, tc)
 	}
-	b, err := json.Marshal(out)
-	if err != nil {
-		return nil
-	}
-	return b
+	return marshalToolCalls(out)
 }
 
 // ollamaFormatFromResponseFormat maps OpenAI response_format to Ollama's `format` field:
@@ -555,7 +570,11 @@ func ollamaOptionsEmpty(o ollamaOptions) bool {
 }
 
 // ollamaFinishReason maps Ollama's done_reason to the OpenAI finish_reason vocabulary.
-func ollamaFinishReason(reason string) string {
+// A message that contains tool calls finishes as tool_calls. Ollama reports that turn as stop.
+func ollamaFinishReason(reason string, hasTools bool) string {
+	if hasTools {
+		return "tool_calls"
+	}
 	switch reason {
 	case "stop", "":
 		return "stop"

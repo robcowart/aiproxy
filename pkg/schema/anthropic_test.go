@@ -112,6 +112,71 @@ func TestAnthropicTranslator_CacheTokens(t *testing.T) {
 	assert.JSONEq(t, `{"cached_tokens":40}`, string(last.Usage.PromptTokensDetails))
 }
 
+func TestAnthropicTranslator_Tools(t *testing.T) {
+	tr := &AnthropicTranslator{}
+	req := &ChatRequest{
+		Model:      "claude-3",
+		ToolChoice: json.RawMessage(`"required"`),
+		Tools:      json.RawMessage(`[{"type":"function","function":{"name":"get_weather","description":"Weather","parameters":{"type":"object"}}}]`),
+		Messages: []Message{
+			{Role: "user", Content: json.RawMessage(`"weather?"`)},
+			{Role: "assistant", ToolCalls: json.RawMessage(`[{"id":"toolu_1","type":"function","function":{"name":"get_weather","arguments":"{\"city\":\"Paris\"}"}}]`)},
+			{Role: "tool", ToolCallID: "toolu_1", Content: json.RawMessage(`"sunny"`)},
+			{Role: "tool", ToolCallID: "toolu_2", Content: json.RawMessage(`"calm"`)},
+		},
+	}
+	br, err := tr.ChatBackendRequest(req)
+	assert.NoError(t, err)
+	var body anthropicRequest
+	assert.NoError(t, json.Unmarshal(br.Body, &body))
+	assert.Equal(t, "any", body.ToolChoice.Type)
+	assert.Equal(t, "get_weather", body.Tools[0].Name)
+	assert.JSONEq(t, `{"type":"object"}`, string(body.Tools[0].InputSchema))
+	assert.Equal(t, "tool_use", body.Messages[1].Content[0].Type)
+	assert.Equal(t, "toolu_1", body.Messages[1].Content[0].ID)
+	assert.JSONEq(t, `{"city":"Paris"}`, string(body.Messages[1].Content[0].Input))
+	assert.Len(t, body.Messages, 3)
+	assert.Equal(t, "tool_result", body.Messages[2].Content[0].Type)
+	assert.Equal(t, "toolu_1", body.Messages[2].Content[0].ToolUseID)
+	assert.Equal(t, "tool_result", body.Messages[2].Content[1].Type)
+
+	respBody := []byte(`{"id":"m1","model":"claude","role":"assistant","content":[{"type":"thinking","thinking":"hmm","signature":"sig"},{"type":"tool_use","id":"toolu_1","name":"get_weather","input":{"city":"Paris"}}],"stop_reason":"tool_use","usage":{"input_tokens":1,"output_tokens":2}}`)
+	resp, err := tr.ChatResponseFromBytes(respBody)
+	assert.NoError(t, err)
+	assert.Equal(t, "tool_calls", resp.Choices[0].FinishReason)
+	assert.Equal(t, "hmm", resp.Choices[0].Message.ReasoningContent)
+	assert.Contains(t, string(resp.Choices[0].Message.ToolCalls), `"id":"toolu_1"`)
+	assert.Contains(t, string(resp.Choices[0].Message.ProviderState), `"signature":"sig"`)
+
+	replay := &ChatRequest{Model: "claude-3", Messages: []Message{resp.Choices[0].Message}}
+	br, err = tr.ChatBackendRequest(replay)
+	assert.NoError(t, err)
+	assert.Contains(t, string(br.Body), `"signature":"sig"`)
+	assert.Contains(t, string(br.Body), `"type":"tool_use"`)
+
+	sse := "event: content_block_start\ndata: {\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_1\",\"name\":\"get_weather\"}}\n\n" +
+		"event: content_block_delta\ndata: {\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"city\\\":\\\"Paris\\\"}\"}}\n\n" +
+		"event: message_delta\ndata: {\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":2}}\n\n" +
+		"event: message_stop\ndata: {}\n\n"
+	rd, err := tr.NewChatStreamReader(nopCloser{strings.NewReader(sse)})
+	assert.NoError(t, err)
+	var all [][]byte
+	for {
+		chunks, done, err := rd.Next()
+		assert.NoError(t, err)
+		all = append(all, chunks...)
+		if done {
+			break
+		}
+	}
+	var callChunk ChatStreamChunk
+	assert.NoError(t, json.Unmarshal(all[1], &callChunk))
+	assert.Contains(t, string(callChunk.Choices[0].Delta.ToolCalls), "Paris")
+	var finish ChatStreamChunk
+	assert.NoError(t, json.Unmarshal(all[2], &finish))
+	assert.Equal(t, "tool_calls", finish.Choices[0].FinishReason)
+}
+
 func TestAnthropicTranslator_UnsupportedEndpoints(t *testing.T) {
 	tr := &AnthropicTranslator{}
 	_, err := tr.EmbeddingsBackendRequest(&EmbeddingsRequest{})

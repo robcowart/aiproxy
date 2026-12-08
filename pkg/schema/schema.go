@@ -105,6 +105,10 @@ type Message struct {
 	Name             string          `json:"name,omitempty"`
 	ToolCalls        json.RawMessage `json:"tool_calls,omitempty"`
 	ToolCallID       string          `json:"tool_call_id,omitempty"`
+	// ProviderState is opaque translator state. Clients send it back unchanged on
+	// the assistant message. Anthropic stores signed thinking blocks. Google stores
+	// thought signatures aligned with tool calls.
+	ProviderState json.RawMessage `json:"provider_state,omitempty"`
 }
 
 // ChatResponse is the canonical OpenAI /v1/chat/completions non-stream body. Timings is llama.cpp's timings object.
@@ -155,6 +159,9 @@ type Delta struct {
 	Content          string          `json:"content,omitempty"`
 	ReasoningContent string          `json:"reasoning_content,omitempty"`
 	ToolCalls        json.RawMessage `json:"tool_calls,omitempty"`
+	// ProviderState is the same opaque blob as Message.ProviderState. Streaming
+	// translators attach it to the chunk that carries finish_reason.
+	ProviderState json.RawMessage `json:"provider_state,omitempty"`
 }
 
 // Usage reports token accounting. The *TokensDetails fields are kept as json.RawMessage so that backend-specific
