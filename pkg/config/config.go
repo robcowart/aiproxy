@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"slices"
 	"strings"
 	"time"
 
@@ -84,7 +85,13 @@ type PoolConfig struct {
 	MaxInflight         int              `koanf:"max_inflight_per_instance"`
 	RateLimit           RateLimitConfig  `koanf:"rate_limit"`
 	Parameters          map[string]any   `koanf:"parameters"`
+	// Inputs lists what the model accepts: text, image, audio, video. It is advertised in /v1/models. Empty means ask
+	// the backend, which only llama.cpp can answer.
+	Inputs []string `koanf:"inputs"`
 }
+
+// validInputs are the accepted values for PoolConfig.Inputs.
+var validInputs = []string{"text", "image", "audio", "video"}
 
 // RateLimitConfig is optional per-pool token-bucket configuration.
 type RateLimitConfig struct {
@@ -232,6 +239,24 @@ func (c *Config) Validate() error {
 		if err := validatePoolParameters(i, p); err != nil {
 			return err
 		}
+		if err := validatePoolInputs(i, p); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func validatePoolInputs(i int, p *PoolConfig) error {
+	if len(p.Inputs) == 0 {
+		return nil
+	}
+	if p.Endpoint != EndpointChatCompletions {
+		return fmt.Errorf("pools[%d] (%s): inputs are only supported on chat_completions pools", i, p.Model)
+	}
+	for _, in := range p.Inputs {
+		if !slices.Contains(validInputs, in) {
+			return fmt.Errorf("pools[%d] (%s): invalid input %q (expected %s)", i, p.Model, in, strings.Join(validInputs, "|"))
+		}
 	}
 	return nil
 }
@@ -376,6 +401,7 @@ func (c *Config) LogEffective(log *zap.Logger) {
 			"max_inflight_per_instance": p.MaxInflight,
 			"rate_limit":                p.RateLimit,
 			"parameters":                p.Parameters,
+			"inputs":                    p.Inputs,
 			"instances":                 insts,
 		})
 	}

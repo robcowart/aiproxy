@@ -212,6 +212,16 @@ type ModelInfo struct {
 	Created int64           `json:"created,omitempty"`
 	OwnedBy string          `json:"owned_by,omitempty"`
 	Meta    json.RawMessage `json:"meta,omitempty"`
+	// MaxModelLen is vLLM's context length.
+	MaxModelLen  int                `json:"max_model_len,omitempty"`
+	Architecture *ModelArchitecture `json:"architecture,omitempty"`
+}
+
+// ModelArchitecture follows the OpenRouter models listing, which llama.cpp also sends. Modalities are text, image,
+// audio and video.
+type ModelArchitecture struct {
+	InputModalities  []string `json:"input_modalities,omitempty"`
+	OutputModalities []string `json:"output_modalities,omitempty"`
 }
 
 // EmbeddingsRequest is the canonical /v1/embeddings request body.

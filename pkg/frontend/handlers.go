@@ -49,6 +49,10 @@ func (f *Frontend) handleChatCompletions(w http.ResponseWriter, r *http.Request)
 	}
 
 	breq, err := pool.Translator.ChatBackendRequest(&req)
+	if errors.Is(err, schema.ErrUnsupportedContent) {
+		writeError(w, http.StatusBadRequest, "unsupported_content", err.Error())
+		return
+	}
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "translate_request", err.Error())
 		return

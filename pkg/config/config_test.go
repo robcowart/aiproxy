@@ -295,6 +295,31 @@ pools:
 	assert.Contains(t, err.Error(), "chat_completions")
 }
 
+func TestLoad_Inputs(t *testing.T) {
+	pool := func(endpoint, inputs string) string {
+		return `
+server:
+  port: 8080
+  api_key: 'x'
+pools:
+  - model: 'm'
+    endpoint: '` + endpoint + `'
+    schema: 'vllm'
+    instances: [{ url: 'http://x:1', api_key: 'k' }]
+    inputs: ` + inputs + `
+`
+	}
+	cfg, err := Load(writeTempConfig(t, pool("chat_completions", "[text, image]")))
+	assert.NoError(t, err)
+	assert.Equal(t, []string{"text", "image"}, cfg.Pools[0].Inputs)
+
+	_, err = Load(writeTempConfig(t, pool("chat_completions", "[text, pictures]")))
+	assert.ErrorContains(t, err, `invalid input "pictures"`)
+
+	_, err = Load(writeTempConfig(t, pool("embeddings", "[text]")))
+	assert.ErrorContains(t, err, "inputs are only supported on chat_completions pools")
+}
+
 func TestLoad_Parameters_LlamaCPPOnlyKeyRejectedOnOpenAI(t *testing.T) {
 	y := `
 server:

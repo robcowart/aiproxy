@@ -223,6 +223,91 @@ func TestServer_ListModels_EnrichesWhenBackendReportsSingleSuffixedModel(t *test
 	assert.Contains(t, body, `"n_ctx_train":262144`)
 }
 
+// listOnePool serves /v1/models from a proxy with a single chat pool in front of backendH.
+func listOnePool(t *testing.T, pool config.PoolConfig, backendH http.HandlerFunc) string {
+	t.Helper()
+	srv := httptest.NewServer(backendH)
+	defer srv.Close()
+	pool.Endpoint = config.EndpointChatCompletions
+	pool.SessionTimeout = 60
+	pool.HealthCheckInterval = 30
+	pool.Instances = []config.InstanceConfig{{URL: srv.URL, APIKey: "beK"}}
+	cfg := &config.Config{
+		Server: config.ServerConfig{Host: "127.0.0.1", Port: 8080, APIKey: "clientkey"},
+		Log:    config.LogConfig{Level: "info", Format: "json"},
+		Pools:  []config.PoolConfig{pool},
+	}
+	assert.NoError(t, cfg.Validate())
+	reg, err := backend.NewRegistry(cfg, schema.NewRegistry())
+	assert.NoError(t, err)
+	h := NewFrontend(cfg, reg, backend.NewForwarder(logging.NewNop(), nil), logging.NewNop(), nil).Handler()
+
+	req := httptest.NewRequest(http.MethodGet, "/v1/models", nil)
+	req.Header.Set("Authorization", "Bearer clientkey")
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	assert.Equal(t, http.StatusOK, w.Code)
+	return w.Body.String()
+}
+
+func TestServer_ListModels_ConfiguredInputs(t *testing.T) {
+	vllm := func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/models" {
+			_, _ = w.Write([]byte(`{"object":"list","data":[{"id":"chat-model","object":"model","owned_by":"vllm","max_model_len":262144}]}`))
+			return
+		}
+		http.NotFound(w, r)
+	}
+	body := listOnePool(t, config.PoolConfig{Model: "chat-model", Schema: config.SchemaVLLM, Inputs: []string{"image"}}, vllm)
+	assert.Contains(t, body, `"max_model_len":262144`)
+	assert.Contains(t, body, `"architecture":{"input_modalities":["text","image"]}`)
+
+	body = listOnePool(t, config.PoolConfig{Model: "chat-model", Schema: config.SchemaVLLM}, vllm)
+	assert.NotContains(t, body, `"architecture"`)
+}
+
+func TestServer_ListModels_LlamaCPPPropsInputs(t *testing.T) {
+	var propsQuery string
+	llama := func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/models":
+			_, _ = w.Write([]byte(`{"object":"list","data":[{"id":"chat-model","object":"model","owned_by":"llamacpp"}]}`))
+		case "/props":
+			propsQuery = r.URL.RawQuery
+			_, _ = w.Write([]byte(`{"modalities":{"vision":true,"audio":false}}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}
+	body := listOnePool(t, config.PoolConfig{Model: "chat-model", Schema: config.SchemaLlamaCPP}, llama)
+	assert.Contains(t, body, `"input_modalities":["text","image"]`)
+	assert.Equal(t, "autoload=false&model=chat-model", propsQuery)
+
+	body = listOnePool(t, config.PoolConfig{Model: "chat-model", Schema: config.SchemaLlamaCPP, Inputs: []string{"text"}}, llama)
+	assert.Contains(t, body, `"input_modalities":["text"]`)
+}
+
+func TestServer_ListModels_LlamaCPPModelsInputs(t *testing.T) {
+	propsCalled := false
+	llama := func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/models":
+			_, _ = w.Write([]byte(`{"object":"list","data":[{"id":"chat-model","object":"model","owned_by":"llamacpp","architecture":{"input_modalities":["text","image"],"output_modalities":["text"]}}]}`))
+		case "/props":
+			propsCalled = true
+			http.NotFound(w, r)
+		default:
+			http.NotFound(w, r)
+		}
+	}
+	body := listOnePool(t, config.PoolConfig{Model: "chat-model", Schema: config.SchemaLlamaCPP}, llama)
+	assert.Contains(t, body, `"architecture":{"input_modalities":["text","image"],"output_modalities":["text"]}`)
+	assert.False(t, propsCalled)
+
+	body = listOnePool(t, config.PoolConfig{Model: "chat-model", Schema: config.SchemaLlamaCPP, Inputs: []string{"text"}}, llama)
+	assert.Contains(t, body, `"architecture":{"input_modalities":["text"],"output_modalities":["text"]}`)
+}
+
 func TestServer_AuthRequired(t *testing.T) {
 	h, cleanup := buildTestServer(t,
 		func(w http.ResponseWriter, _ *http.Request) {},

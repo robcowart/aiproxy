@@ -37,6 +37,12 @@ type geminiPart struct {
 	ThoughtSignature string                  `json:"thoughtSignature,omitempty"`
 	FunctionCall     *geminiFunctionCall     `json:"functionCall,omitempty"`
 	FunctionResponse *geminiFunctionResponse `json:"functionResponse,omitempty"`
+	InlineData       *geminiBlob             `json:"inlineData,omitempty"`
+}
+
+type geminiBlob struct {
+	MimeType string `json:"mimeType"`
+	Data     string `json:"data"`
 }
 
 type geminiContent struct {
@@ -152,11 +158,11 @@ func (*GoogleTranslator) ChatBackendRequest(req *ChatRequest) (*BackendRequest, 
 				gr.SystemInstruction.Parts = append(gr.SystemInstruction.Parts, geminiPart{Text: text})
 			}
 		case "user":
-			text, err := messageContentToText(m.Content)
+			parts, err := geminiUserParts(m.Content)
 			if err != nil {
 				return nil, err
 			}
-			gr.Contents = append(gr.Contents, geminiContent{Role: "user", Parts: []geminiPart{{Text: text}}})
+			gr.Contents = append(gr.Contents, geminiContent{Role: "user", Parts: parts})
 		case "assistant":
 			parts, err := geminiModelParts(m)
 			if err != nil {
@@ -345,6 +351,32 @@ func geminiCallingConfig(raw json.RawMessage) (*geminiToolConfig, error) {
 		cfg.FunctionCallingConfig.AllowedFunctionNames = []string{choice.Name}
 	}
 	return cfg, nil
+}
+
+// geminiUserParts keeps the order of text and media. Images, audio, and video go inline; Gemini cannot fetch an
+// arbitrary http(s) image URL.
+func geminiUserParts(raw json.RawMessage) ([]geminiPart, error) {
+	parts, err := messageContentParts(raw)
+	if err != nil {
+		return nil, err
+	}
+	var out []geminiPart
+	for _, p := range parts {
+		if p.Media == nil {
+			if p.Text != "" {
+				out = append(out, geminiPart{Text: p.Text})
+			}
+			continue
+		}
+		if p.Media.URL != "" {
+			return nil, unsupportedMedia("google", p.Media)
+		}
+		out = append(out, geminiPart{InlineData: &geminiBlob{MimeType: p.Media.MimeType, Data: p.Media.Data}})
+	}
+	if len(out) == 0 {
+		out = []geminiPart{{Text: partsText(parts)}}
+	}
+	return out, nil
 }
 
 func geminiModelParts(m Message) ([]geminiPart, error) {

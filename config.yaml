@@ -31,6 +31,7 @@ pools:
         #   insecure_skip_verify: false         # Set to true to skip certificate verification (not recommended for production)
     session_timeout: 300      # seconds
     health_check_interval: 30 # seconds
+    # inputs: [text, image]      # Optional: what the model accepts (text, image, audio, video), advertised in /v1/models as architecture.input_modalities. Only valid when endpoint is 'chat_completions'. Empty uses what the backend reports; llamacpp does, vllm does not.
     # parameters:                # Optional: statically override request fields for every chat_completions request to this pool. Only valid when endpoint is 'chat_completions'.
     #   temperature: 0.2         # number, 0..2
     #   top_p: 0.95              # number

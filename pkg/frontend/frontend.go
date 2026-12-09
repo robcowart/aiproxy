@@ -5,10 +5,12 @@ package frontend
 import (
 	"context"
 	"crypto/tls"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"slices"
 	"sort"
 	"sync"
@@ -243,11 +245,29 @@ func (f *Frontend) resolveModelInfo(ctx context.Context, p *backend.Pool) schema
 }
 
 // fetchModelInfo probes one healthy backend instance in the pool for its /v1/models listing and extracts the entry
-// matching the pool's configured model. On any failure it returns the minimal fallback info.
+// matching the pool's configured model. On any failure it returns the minimal fallback info. Configured inputs replace
+// the input modalities the backend reports, also on the fallback.
 func (f *Frontend) fetchModelInfo(ctx context.Context, p *backend.Pool) schema.ModelInfo {
-	fallback := schema.ModelInfo{ID: p.Model, Object: "model", OwnedBy: string(p.Schema)}
-
 	inst := p.FirstHealthy()
+	info := f.probeModels(ctx, p, inst)
+	var inputs []string
+	switch {
+	case len(p.Inputs) > 0:
+		inputs = withText(p.Inputs)
+	case info.Architecture == nil || len(info.Architecture.InputModalities) == 0:
+		inputs = f.propsInputs(ctx, p, inst)
+	}
+	if len(inputs) > 0 {
+		if info.Architecture == nil {
+			info.Architecture = &schema.ModelArchitecture{}
+		}
+		info.Architecture.InputModalities = inputs
+	}
+	return info
+}
+
+func (f *Frontend) probeModels(ctx context.Context, p *backend.Pool, inst *backend.Instance) schema.ModelInfo {
+	fallback := schema.ModelInfo{ID: p.Model, Object: "model", OwnedBy: string(p.Schema)}
 	if inst == nil {
 		return fallback
 	}
@@ -255,16 +275,8 @@ func (f *Frontend) fetchModelInfo(ctx context.Context, p *backend.Pool) schema.M
 	if err != nil {
 		return fallback
 	}
-	probeCtx, cancel := context.WithTimeout(ctx, modelsProbeTimeout)
-	defer cancel()
-	resp, finish, err := f.fwd.Do(probeCtx, p, inst, breq)
-	if err != nil {
-		return fallback
-	}
-	defer func() { _ = resp.Body.Close() }()
-	defer finish(nil)
-	body, err := io.ReadAll(resp.Body)
-	if err != nil || resp.StatusCode >= 400 {
+	body, ok := f.probe(ctx, p, inst, breq)
+	if !ok {
 		return fallback
 	}
 	models, err := p.Translator.ModelsResponseFromBytes(body)
@@ -285,6 +297,65 @@ func (f *Frontend) fetchModelInfo(ctx context.Context, p *backend.Pool) schema.M
 		return m
 	}
 	return fallback
+}
+
+// propsInputs returns the modalities a llama.cpp chat pool reports in /props, for servers whose /v1/models lacks
+// them. Other backends do not report them, so the result is nil.
+func (f *Frontend) propsInputs(ctx context.Context, p *backend.Pool, inst *backend.Instance) []string {
+	if inst == nil || p.Schema != config.SchemaLlamaCPP || p.Endpoint != config.EndpointChatCompletions {
+		return nil
+	}
+	// a router must not load a model just to describe it
+	path := "/props?autoload=false&model=" + url.QueryEscape(p.Model)
+	body, ok := f.probe(ctx, p, inst, &schema.BackendRequest{Method: http.MethodGet, Path: path})
+	if !ok {
+		return nil
+	}
+	var props struct {
+		Modalities *struct {
+			Vision bool `json:"vision"`
+			Audio  bool `json:"audio"`
+			Video  bool `json:"video"`
+		} `json:"modalities"`
+	}
+	if err := json.Unmarshal(body, &props); err != nil || props.Modalities == nil {
+		return nil
+	}
+	inputs := []string{"text"}
+	if props.Modalities.Vision {
+		inputs = append(inputs, "image")
+	}
+	if props.Modalities.Audio {
+		inputs = append(inputs, "audio")
+	}
+	if props.Modalities.Video {
+		inputs = append(inputs, "video")
+	}
+	return inputs
+}
+
+// probe issues one bounded out-of-band GET and returns the body of a successful response.
+func (f *Frontend) probe(ctx context.Context, p *backend.Pool, inst *backend.Instance, breq *schema.BackendRequest) ([]byte, bool) {
+	probeCtx, cancel := context.WithTimeout(ctx, modelsProbeTimeout)
+	defer cancel()
+	resp, finish, err := f.fwd.Do(probeCtx, p, inst, breq)
+	if err != nil {
+		return nil, false
+	}
+	defer func() { _ = resp.Body.Close() }()
+	defer finish(nil)
+	body, err := io.ReadAll(resp.Body)
+	if err != nil || resp.StatusCode >= 400 {
+		return nil, false
+	}
+	return body, true
+}
+
+func withText(inputs []string) []string {
+	if slices.Contains(inputs, "text") {
+		return slices.Clone(inputs)
+	}
+	return append([]string{"text"}, inputs...)
 }
 
 // selectModel picks the backend ModelInfo entry that corresponds to the pool's configured model name. It first

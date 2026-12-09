@@ -462,6 +462,21 @@ func ollamaMessageFromCanonical(m Message, names map[string]string) (ollamaMessa
 		Thinking: m.ReasoningContent,
 		ToolName: m.Name,
 	}
+	if m.Role == "user" {
+		parts, err := messageContentParts(m.Content)
+		if err != nil {
+			return ollamaMessage{}, err
+		}
+		for _, p := range parts {
+			if p.Media == nil {
+				continue
+			}
+			if p.Media.Kind != "image" || p.Media.URL != "" {
+				return ollamaMessage{}, unsupportedMedia("ollama", p.Media)
+			}
+			om.Images = append(om.Images, p.Media.Data)
+		}
+	}
 	if m.Role == "tool" && om.ToolName == "" {
 		if n := names[m.ToolCallID]; n != "" {
 			om.ToolName = n

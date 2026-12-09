@@ -62,6 +62,7 @@ pools:
           insecure_skip_verify: false
     session_timeout: 300       # seconds
     health_check_interval: 30  # seconds
+    # inputs: [text, image]    # optional, see below
 
   - model: 'nemotron-embed-1b-v2'
     endpoint: 'embeddings' # chat_completions, embeddings, rerank, infill (infill requires schema: llamacpp)
@@ -72,6 +73,8 @@ pools:
     session_timeout: 300       # seconds
     health_check_interval: 30  # seconds
 ```
+
+`inputs` on a `chat_completions` pool lists what the model accepts: `text`, `image`, `audio`, `video`. `/v1/models` advertises it as `architecture.input_modalities`, so clients can refuse attachments the model cannot read. Without it, the value comes from the backend: llama.cpp sends it in `/v1/models`, and older llama.cpp servers are asked via `/props`. vLLM does not report it, so set `inputs` for vLLM pools.
 
 ## Example `docker-compose.yaml`
 

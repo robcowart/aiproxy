@@ -26,16 +26,24 @@ type anthropicMessage struct {
 }
 
 type anthropicPart struct {
-	Type      string          `json:"type"`
-	Text      string          `json:"text,omitempty"`
-	Thinking  string          `json:"thinking,omitempty"`
-	Signature string          `json:"signature,omitempty"`
-	Data      string          `json:"data,omitempty"`
-	ID        string          `json:"id,omitempty"`
-	Name      string          `json:"name,omitempty"`
-	Input     json.RawMessage `json:"input,omitempty"`
-	ToolUseID string          `json:"tool_use_id,omitempty"`
-	Content   json.RawMessage `json:"content,omitempty"`
+	Type      string           `json:"type"`
+	Text      string           `json:"text,omitempty"`
+	Thinking  string           `json:"thinking,omitempty"`
+	Signature string           `json:"signature,omitempty"`
+	Data      string           `json:"data,omitempty"`
+	ID        string           `json:"id,omitempty"`
+	Name      string           `json:"name,omitempty"`
+	Input     json.RawMessage  `json:"input,omitempty"`
+	ToolUseID string           `json:"tool_use_id,omitempty"`
+	Content   json.RawMessage  `json:"content,omitempty"`
+	Source    *anthropicSource `json:"source,omitempty"`
+}
+
+type anthropicSource struct {
+	Type      string `json:"type"`
+	MediaType string `json:"media_type,omitempty"`
+	Data      string `json:"data,omitempty"`
+	URL       string `json:"url,omitempty"`
 }
 
 type anthropicTool struct {
@@ -592,10 +600,11 @@ func appendAnthropicMessages(a *anthropicRequest, messages []Message) error {
 			}
 			a.System += text
 		case "user":
-			a.Messages = append(a.Messages, anthropicMessage{
-				Role:    "user",
-				Content: []anthropicPart{{Type: "text", Text: text}},
-			})
+			content, err := anthropicUserParts(m.Content)
+			if err != nil {
+				return err
+			}
+			a.Messages = append(a.Messages, anthropicMessage{Role: "user", Content: content})
 		case "assistant":
 			parts, err := anthropicPartsFromMessage(m)
 			if err != nil {
@@ -620,6 +629,42 @@ func appendAnthropicMessages(a *anthropicRequest, messages []Message) error {
 		}
 	}
 	return nil
+}
+
+// anthropicImageTypes are the image media types the Messages API accepts.
+var anthropicImageTypes = map[string]bool{"image/jpeg": true, "image/png": true, "image/gif": true, "image/webp": true}
+
+// anthropicUserParts keeps the order of text and images. Empty text blocks are dropped because Anthropic rejects them,
+// unless the message would otherwise be empty.
+func anthropicUserParts(raw json.RawMessage) ([]anthropicPart, error) {
+	parts, err := messageContentParts(raw)
+	if err != nil {
+		return nil, err
+	}
+	var out []anthropicPart
+	for _, p := range parts {
+		if p.Media == nil {
+			if p.Text != "" {
+				out = append(out, anthropicPart{Type: "text", Text: p.Text})
+			}
+			continue
+		}
+		if p.Media.Kind != "image" {
+			return nil, unsupportedMedia("anthropic", p.Media)
+		}
+		if p.Media.URL != "" {
+			out = append(out, anthropicPart{Type: "image", Source: &anthropicSource{Type: "url", URL: p.Media.URL}})
+			continue
+		}
+		if !anthropicImageTypes[p.Media.MimeType] {
+			return nil, fmt.Errorf("%w: anthropic does not accept %s images", ErrUnsupportedContent, p.Media.MimeType)
+		}
+		out = append(out, anthropicPart{Type: "image", Source: &anthropicSource{Type: "base64", MediaType: p.Media.MimeType, Data: p.Media.Data}})
+	}
+	if len(out) == 0 {
+		out = []anthropicPart{{Type: "text", Text: partsText(parts)}}
+	}
+	return out, nil
 }
 
 func anthropicToolResultMessage(m anthropicMessage) bool {

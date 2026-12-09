@@ -25,6 +25,7 @@ type Pool struct {
 	HealthPath string
 	Sessions   *SessionMap
 	Parameters map[string]any
+	Inputs     []string
 
 	rrCounter atomic.Uint64
 }
@@ -52,6 +53,7 @@ func NewPool(p config.PoolConfig, tr schema.Translator) (*Pool, error) {
 		HealthPath: hp,
 		Sessions:   NewSessionMap(p.SessionTimeoutDuration()),
 		Parameters: p.Parameters,
+		Inputs:     p.Inputs,
 	}, nil
 }
 
