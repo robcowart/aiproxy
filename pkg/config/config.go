@@ -54,6 +54,20 @@ type ServerConfig struct {
 	Port   int       `koanf:"port"`
 	APIKey string    `koanf:"api_key"`
 	TLS    TLSConfig `koanf:"tls"`
+	// StreamKeepalive is the idle time in seconds after which a chat stream gets an SSE comment. 0 means 15, a negative
+	// value turns keepalives off.
+	StreamKeepalive int `koanf:"stream_keepalive"`
+}
+
+// StreamKeepaliveDuration returns the keepalive interval, or 0 when keepalives are off.
+func (s ServerConfig) StreamKeepaliveDuration() time.Duration {
+	switch {
+	case s.StreamKeepalive < 0:
+		return 0
+	case s.StreamKeepalive == 0:
+		return 15 * time.Second
+	}
+	return time.Duration(s.StreamKeepalive) * time.Second
 }
 
 // LogConfig configures the process-wide logger.
@@ -88,6 +102,10 @@ type PoolConfig struct {
 	// Inputs lists what the model accepts: text, image, audio, video. It is advertised in /v1/models. Empty means ask
 	// the backend, which only llama.cpp can answer.
 	Inputs []string `koanf:"inputs"`
+	// ContextLength and MaxCompletionTokens replace the limits advertised in /v1/models. Zero uses what the backend
+	// reports.
+	ContextLength       int `koanf:"context_length"`
+	MaxCompletionTokens int `koanf:"max_completion_tokens"`
 }
 
 // validInputs are the accepted values for PoolConfig.Inputs.
@@ -241,6 +259,9 @@ func (c *Config) Validate() error {
 		}
 		if err := validatePoolInputs(i, p); err != nil {
 			return err
+		}
+		if p.ContextLength < 0 || p.MaxCompletionTokens < 0 {
+			return fmt.Errorf("pools[%d] (%s): context_length and max_completion_tokens must be >= 0", i, p.Model)
 		}
 	}
 	return nil
@@ -402,15 +423,18 @@ func (c *Config) LogEffective(log *zap.Logger) {
 			"rate_limit":                p.RateLimit,
 			"parameters":                p.Parameters,
 			"inputs":                    p.Inputs,
+			"context_length":            p.ContextLength,
+			"max_completion_tokens":     p.MaxCompletionTokens,
 			"instances":                 insts,
 		})
 	}
 	log.Info("effective configuration",
 		zap.Any("server", map[string]any{
-			"host":    c.Server.Host,
-			"port":    c.Server.Port,
-			"api_key": redact(c.Server.APIKey),
-			"tls":     c.Server.TLS,
+			"host":             c.Server.Host,
+			"port":             c.Server.Port,
+			"api_key":          redact(c.Server.APIKey),
+			"tls":              c.Server.TLS,
+			"stream_keepalive": c.Server.StreamKeepaliveDuration().String(),
 		}),
 		zap.Any("log", map[string]any{
 			"level":  c.Log.Level,

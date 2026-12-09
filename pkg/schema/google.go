@@ -55,6 +55,35 @@ type geminiGenerationConfig struct {
 	TopP            *float64 `json:"topP,omitempty"`
 	MaxOutputTokens *int     `json:"maxOutputTokens,omitempty"`
 	StopSequences   []string `json:"stopSequences,omitempty"`
+
+	ThinkingConfig *geminiThinkingConfig `json:"thinkingConfig,omitempty"`
+}
+
+// geminiThinkingConfig sets the thinking budget. 0 turns thinking off and -1 lets the model choose.
+type geminiThinkingConfig struct {
+	ThinkingBudget  *int `json:"thinkingBudget,omitempty"`
+	IncludeThoughts bool `json:"includeThoughts,omitempty"`
+}
+
+// geminiEffortBudgets follow the Gemini OpenAI compatibility layer for low, medium and high.
+var geminiEffortBudgets = map[string]int{"minimal": 512, "low": 1024, "medium": 8192, "high": 24576, "xhigh": 32768}
+
+func geminiThinking(p reasoningPlan) *geminiThinkingConfig {
+	if !p.set {
+		return nil
+	}
+	budget := -1
+	switch {
+	case p.off:
+		budget = 0
+	case p.budget > 0:
+		budget = p.budget
+	case p.effort != "":
+		if b, ok := geminiEffortBudgets[p.effort]; ok {
+			budget = b
+		}
+	}
+	return &geminiThinkingConfig{ThinkingBudget: &budget, IncludeThoughts: p.on() && !p.exclude}
 }
 
 type geminiFunctionDecl struct {
@@ -123,8 +152,9 @@ type geminiResponse struct {
 // ChatBackendRequest translates a canonical chat request to Gemini.
 func (*GoogleTranslator) ChatBackendRequest(req *ChatRequest) (*BackendRequest, error) {
 	gr := geminiRequest{GenerationConfig: &geminiGenerationConfig{
-		Temperature: req.Temperature,
-		TopP:        req.TopP,
+		Temperature:    req.Temperature,
+		TopP:           req.TopP,
+		ThinkingConfig: geminiThinking(req.reasoningPlan()),
 	}}
 	if req.MaxTokens != nil {
 		gr.GenerationConfig.MaxOutputTokens = req.MaxTokens
@@ -293,7 +323,8 @@ func (*GoogleTranslator) ModelsBackendRequest() (*BackendRequest, error) {
 
 // ModelsResponseFromBytes converts the Gemini models list. The Gemini `name` field (e.g., "models/gemini-1.5-pro") is
 // stripped of its "models/" prefix to form the canonical id; the full raw entry is preserved under Meta so
-// provider-specific fields (version, displayName, inputTokenLimit, supportedGenerationMethods, ...) are not lost.
+// provider-specific fields (version, displayName, inputTokenLimit, supportedGenerationMethods, ...) are not lost. The
+// token limits and sampling defaults also fill the normalized fields.
 func (*GoogleTranslator) ModelsResponseFromBytes(body []byte) ([]ModelInfo, error) {
 	var wrapper struct {
 		Models []json.RawMessage `json:"models"`
@@ -304,7 +335,12 @@ func (*GoogleTranslator) ModelsResponseFromBytes(body []byte) ([]ModelInfo, erro
 	out := make([]ModelInfo, 0, len(wrapper.Models))
 	for _, raw := range wrapper.Models {
 		var fields struct {
-			Name string `json:"name"`
+			Name             string   `json:"name"`
+			InputTokenLimit  int      `json:"inputTokenLimit"`
+			OutputTokenLimit int      `json:"outputTokenLimit"`
+			Temperature      *float64 `json:"temperature"`
+			TopP             *float64 `json:"topP"`
+			TopK             *int     `json:"topK"`
 		}
 		if err := json.Unmarshal(raw, &fields); err != nil {
 			continue
@@ -313,7 +349,20 @@ func (*GoogleTranslator) ModelsResponseFromBytes(body []byte) ([]ModelInfo, erro
 		if id == "" {
 			continue
 		}
-		out = append(out, ModelInfo{ID: id, Object: "model", OwnedBy: "google", Meta: raw})
+		mi := ModelInfo{ID: id, Object: "model", OwnedBy: "google", ContextLength: fields.InputTokenLimit, Meta: raw}
+		if fields.OutputTokenLimit > 0 {
+			mi.TopProvider = &ModelTopProvider{MaxCompletionTokens: fields.OutputTokenLimit}
+		}
+		if fields.Temperature != nil {
+			setDefaultParam(&mi, "temperature", *fields.Temperature)
+		}
+		if fields.TopP != nil {
+			setDefaultParam(&mi, "top_p", *fields.TopP)
+		}
+		if fields.TopK != nil {
+			setDefaultParam(&mi, "top_k", *fields.TopK)
+		}
+		out = append(out, mi)
 	}
 	return out, nil
 }

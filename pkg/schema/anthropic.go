@@ -68,7 +68,16 @@ type anthropicRequest struct {
 	StopSeq     []string             `json:"stop_sequences,omitempty"`
 	Tools       []anthropicTool      `json:"tools,omitempty"`
 	ToolChoice  *anthropicToolChoice `json:"tool_choice,omitempty"`
+	Thinking    *anthropicThinking   `json:"thinking,omitempty"`
 }
+
+type anthropicThinking struct {
+	Type         string `json:"type"`
+	BudgetTokens int    `json:"budget_tokens"`
+}
+
+// anthropicMinBudget is the smallest thinking budget the Messages API accepts.
+const anthropicMinBudget = 1024
 
 type anthropicResponse struct {
 	ID         string          `json:"id"`
@@ -113,6 +122,20 @@ func (*AnthropicTranslator) ChatBackendRequest(req *ChatRequest) (*BackendReques
 		a.MaxTokens = *req.MaxCompletionTok
 	} else {
 		a.MaxTokens = 1024
+	}
+	if p := req.reasoningPlan(); p.on() {
+		budget := p.budget
+		if budget == 0 {
+			budget = effortBudget(p.effort, a.MaxTokens)
+		}
+		budget = max(budget, anthropicMinBudget)
+		// The budget is part of max_tokens and must be smaller than it.
+		if a.MaxTokens <= budget {
+			a.MaxTokens = budget + 1024
+		}
+		a.Thinking = &anthropicThinking{Type: "enabled", BudgetTokens: budget}
+		// Extended thinking rejects a changed temperature or top_p.
+		a.Temperature, a.TopP = nil, nil
 	}
 	if stops, err := decodeStringOrArray(req.Stop); err == nil {
 		a.StopSeq = stops

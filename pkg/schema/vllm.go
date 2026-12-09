@@ -16,6 +16,30 @@ func (*VLLMTranslator) Name() string { return "vllm" }
 // HealthPath returns the vLLM /health endpoint.
 func (*VLLMTranslator) HealthPath() string { return "/health" }
 
+// ChatBackendRequest maps the reasoning object to reasoning_effort, include_reasoning and thinking_token_budget.
+// Turning thinking off sets the chat template switches that Qwen (enable_thinking) and DeepSeek (thinking) read.
+func (t *VLLMTranslator) ChatBackendRequest(req *ChatRequest) (*BackendRequest, error) {
+	if req.Reasoning == nil {
+		return t.OpenAITranslator.ChatBackendRequest(req)
+	}
+	p := req.reasoningPlan()
+	r := *req
+	r.Reasoning = nil
+	if p.off {
+		r.ChatTemplateKwargs = mergeObject(r.ChatTemplateKwargs, map[string]any{"enable_thinking": false, "thinking": false})
+	} else if r.ReasoningEffort == "" {
+		r.ReasoningEffort = p.effort
+	}
+	if p.on() && p.budget > 0 {
+		r.Extra = r.Extra.With("thinking_token_budget", p.budget)
+	}
+	if p.exclude && r.IncludeReasoning == nil {
+		f := false
+		r.IncludeReasoning = &f
+	}
+	return t.OpenAITranslator.ChatBackendRequest(&r)
+}
+
 // ChatResponseFromBytes parses a non-stream vLLM response into the canonical chat response.
 func (*VLLMTranslator) ChatResponseFromBytes(body []byte) (*ChatResponse, error) {
 	normalized, err := normalizeVLLMChat(body)

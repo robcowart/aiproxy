@@ -4,13 +4,13 @@ package frontend
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/tls"
-	"encoding/json"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
-	"net/url"
 	"slices"
 	"sort"
 	"sync"
@@ -30,8 +30,9 @@ const modelsCacheTTL = 60 * time.Second
 const modelsProbeTimeout = 5 * time.Second
 
 type modelsCacheEntry struct {
-	info   schema.ModelInfo
-	expiry time.Time
+	info      schema.ModelInfo
+	backendID string
+	expiry    time.Time
 }
 
 // Frontend is the aiproxy HTTP server.
@@ -42,6 +43,8 @@ type Frontend struct {
 	log     *zap.Logger
 	metrics *metrics.Metrics
 	handler http.Handler
+
+	keepalive time.Duration
 
 	modelsMu    sync.Mutex
 	modelsCache map[string]modelsCacheEntry
@@ -58,6 +61,7 @@ func NewFrontend(cfg *config.Config, pools *backend.Registry, fwd *backend.Forwa
 		fwd:         fwd,
 		log:         log,
 		metrics:     m,
+		keepalive:   cfg.Server.StreamKeepaliveDuration(),
 		modelsCache: make(map[string]modelsCacheEntry),
 	}
 	f.handler = f.buildHandler()
@@ -122,10 +126,22 @@ func (f *Frontend) buildHandler() http.Handler {
 	if f.metrics != nil {
 		mux.Handle("GET /metrics", f.metrics.Handler())
 	}
-	mux.Handle("GET /v1/models", http.HandlerFunc(f.handleListModels))
-	mux.Handle("POST /v1/chat/completions", http.HandlerFunc(f.handleChatCompletions))
-	mux.Handle("POST /v1/embeddings", http.HandlerFunc(f.handleEmbeddings))
-	mux.Handle("POST /v1/rerank", http.HandlerFunc(f.handleRerank))
+	// /v1 is the OpenAI base, /api/v1 the OpenRouter base, and llama-server also serves the routes without a prefix.
+	for _, prefix := range []string{"/v1", "/api/v1", ""} {
+		mux.Handle("GET "+prefix+"/models", http.HandlerFunc(f.handleListModels))
+		mux.Handle("POST "+prefix+"/chat/completions", http.HandlerFunc(f.handleChatCompletions))
+		mux.Handle("POST "+prefix+"/embeddings", http.HandlerFunc(f.handleEmbeddings))
+		mux.Handle("POST "+prefix+"/rerank", http.HandlerFunc(f.handleRerank))
+		mux.Handle("POST "+prefix+"/reranking", http.HandlerFunc(f.handleRerank))
+		mux.Handle("GET "+prefix+"/models/{id...}", http.HandlerFunc(f.handleModel))
+	}
+	// Unprefixed /completions is llama-server's native completion API, so only the OpenAI form is served.
+	mux.Handle("POST /v1/completions", f.handleNative(completionsRoute))
+	mux.Handle("POST /api/v1/completions", f.handleNative(completionsRoute))
+	mux.Handle("POST /tokenize", f.handleNative(tokenizeRoute))
+	mux.Handle("POST /detokenize", f.handleNative(detokenizeRoute))
+	mux.Handle("POST /apply-template", f.handleNative(templateRoute))
+	mux.Handle("GET /props", http.HandlerFunc(f.handleProps))
 	mux.Handle("POST /infill", http.HandlerFunc(f.handleInfill))
 
 	skip := map[string]bool{"/health": true, "/metrics": true}
@@ -139,9 +155,13 @@ func (f *Frontend) buildHandler() http.Handler {
 func (f *Frontend) requestLogger(h http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()
+		id := requestID(r)
+		w.Header().Set("X-Request-Id", id)
+		r = r.WithContext(backend.WithRequestID(r.Context(), id))
 		rw := &respRecorder{ResponseWriter: w, status: http.StatusOK}
 		h.ServeHTTP(rw, r)
 		fields := []zap.Field{
+			zap.String("request_id", id),
 			zap.String("method", r.Method),
 			zap.String("path", r.URL.Path),
 			zap.String("client", r.RemoteAddr),
@@ -157,6 +177,25 @@ func (f *Frontend) requestLogger(h http.Handler) http.Handler {
 		}
 		f.log.Info("client request", fields...)
 	})
+}
+
+// requestID returns the client X-Request-Id when it is short printable ASCII, else a new random id.
+func requestID(r *http.Request) string {
+	if id := r.Header.Get("X-Request-Id"); id != "" && len(id) <= 128 {
+		printable := true
+		for _, c := range []byte(id) {
+			if c < 0x21 || c > 0x7e {
+				printable = false
+				break
+			}
+		}
+		if printable {
+			return id
+		}
+	}
+	var b [16]byte
+	_, _ = rand.Read(b[:])
+	return "req-" + hex.EncodeToString(b[:])
 }
 
 type respRecorder struct {
@@ -228,64 +267,83 @@ func (f *Frontend) handleListModels(w http.ResponseWriter, r *http.Request) {
 // resolveModelInfo returns cached metadata for a pool if fresh, otherwise probes the backend once and caches the result
 // (success or fallback).
 func (f *Frontend) resolveModelInfo(ctx context.Context, p *backend.Pool) schema.ModelInfo {
+	return f.cachedModel(ctx, p).info
+}
+
+// backendModelID returns the id the backend uses for the pool's model.
+func (f *Frontend) backendModelID(ctx context.Context, p *backend.Pool) string {
+	return f.cachedModel(ctx, p).backendID
+}
+
+func (f *Frontend) cachedModel(ctx context.Context, p *backend.Pool) modelsCacheEntry {
 	now := time.Now()
 	f.modelsMu.Lock()
 	if ent, ok := f.modelsCache[p.Model]; ok && now.Before(ent.expiry) {
 		f.modelsMu.Unlock()
-		return ent.info
+		return ent
 	}
 	f.modelsMu.Unlock()
 
-	info := f.fetchModelInfo(ctx, p)
+	info, backendID := f.fetchModelInfo(ctx, p)
+	ent := modelsCacheEntry{info: info, backendID: backendID, expiry: time.Now().Add(modelsCacheTTL)}
 
 	f.modelsMu.Lock()
-	f.modelsCache[p.Model] = modelsCacheEntry{info: info, expiry: time.Now().Add(modelsCacheTTL)}
+	f.modelsCache[p.Model] = ent
 	f.modelsMu.Unlock()
-	return info
+	return ent
 }
 
-// fetchModelInfo probes one healthy backend instance in the pool for its /v1/models listing and extracts the entry
-// matching the pool's configured model. On any failure it returns the minimal fallback info. Configured inputs replace
-// the input modalities the backend reports, also on the fallback.
-func (f *Frontend) fetchModelInfo(ctx context.Context, p *backend.Pool) schema.ModelInfo {
+// fetchModelInfo probes one healthy backend instance in the pool for its models listing, extracts the entry matching
+// the pool's configured model, and adds what the backend's detail endpoint reports. Pool config overrides come last,
+// so they also apply to the minimal fallback returned when probing fails.
+func (f *Frontend) fetchModelInfo(ctx context.Context, p *backend.Pool) (schema.ModelInfo, string) {
 	inst := p.FirstHealthy()
-	info := f.probeModels(ctx, p, inst)
-	var inputs []string
-	switch {
-	case len(p.Inputs) > 0:
-		inputs = withText(p.Inputs)
-	case info.Architecture == nil || len(info.Architecture.InputModalities) == 0:
-		inputs = f.propsInputs(ctx, p, inst)
+	info, backendID := f.probeModels(ctx, p, inst)
+	if d, ok := p.Translator.(schema.ModelDetailer); ok && inst != nil {
+		f.applyDetails(ctx, p, inst, d, &info, backendID)
 	}
-	if len(inputs) > 0 {
-		if info.Architecture == nil {
-			info.Architecture = &schema.ModelArchitecture{}
+	if p.Endpoint != config.EndpointChatCompletions {
+		info.DefaultParameters = nil
+	}
+	info.SetInputModalities(p.Inputs)
+	if p.ContextLength > 0 {
+		info.ContextLength = p.ContextLength
+		if info.TopProvider != nil {
+			info.TopProvider.ContextLength = p.ContextLength
 		}
-		info.Architecture.InputModalities = inputs
 	}
-	return info
+	if p.MaxCompletionTokens > 0 {
+		if info.TopProvider == nil {
+			info.TopProvider = &schema.ModelTopProvider{}
+		}
+		info.TopProvider.MaxCompletionTokens = p.MaxCompletionTokens
+	}
+	info.FinishLimits()
+	return info, backendID
 }
 
-func (f *Frontend) probeModels(ctx context.Context, p *backend.Pool, inst *backend.Instance) schema.ModelInfo {
+// probeModels returns the pool's entry from the backend listing and the id the backend uses for it.
+func (f *Frontend) probeModels(ctx context.Context, p *backend.Pool, inst *backend.Instance) (schema.ModelInfo, string) {
 	fallback := schema.ModelInfo{ID: p.Model, Object: "model", OwnedBy: string(p.Schema)}
 	if inst == nil {
-		return fallback
+		return fallback, p.Model
 	}
 	breq, err := p.Translator.ModelsBackendRequest()
 	if err != nil {
-		return fallback
+		return fallback, p.Model
 	}
 	body, ok := f.probe(ctx, p, inst, breq)
 	if !ok {
-		return fallback
+		return fallback, p.Model
 	}
 	models, err := p.Translator.ModelsResponseFromBytes(body)
 	if err != nil {
 		f.log.Debug("models probe parse failed",
 			zap.String("pool", p.Model), zap.String("instance", inst.URL), zap.Error(err))
-		return fallback
+		return fallback, p.Model
 	}
 	if m, ok := selectModel(models, p.Model); ok {
+		backendID := m.ID
 		m.ID = p.Model
 		m.Aliases = nil
 		if m.Object == "" {
@@ -294,47 +352,27 @@ func (f *Frontend) probeModels(ctx context.Context, p *backend.Pool, inst *backe
 		if m.OwnedBy == "" {
 			m.OwnedBy = string(p.Schema)
 		}
-		return m
+		return m, backendID
 	}
-	return fallback
+	return fallback, p.Model
 }
 
-// propsInputs returns the modalities a llama.cpp chat pool reports in /props, for servers whose /v1/models lacks
-// them. Other backends do not report them, so the result is nil.
-func (f *Frontend) propsInputs(ctx context.Context, p *backend.Pool, inst *backend.Instance) []string {
-	if inst == nil || p.Schema != config.SchemaLlamaCPP || p.Endpoint != config.EndpointChatCompletions {
-		return nil
+func (f *Frontend) applyDetails(ctx context.Context, p *backend.Pool, inst *backend.Instance, d schema.ModelDetailer, info *schema.ModelInfo, backendID string) {
+	breq, err := d.ModelDetailsRequest(backendID)
+	if err != nil {
+		return
 	}
-	// a router must not load a model just to describe it
-	path := "/props?autoload=false&model=" + url.QueryEscape(p.Model)
-	body, ok := f.probe(ctx, p, inst, &schema.BackendRequest{Method: http.MethodGet, Path: path})
+	body, ok := f.probe(ctx, p, inst, breq)
 	if !ok {
-		return nil
+		return
 	}
-	var props struct {
-		Modalities *struct {
-			Vision bool `json:"vision"`
-			Audio  bool `json:"audio"`
-			Video  bool `json:"video"`
-		} `json:"modalities"`
+	if err := d.ApplyModelDetails(info, body); err != nil {
+		f.log.Debug("model details parse failed",
+			zap.String("pool", p.Model), zap.String("instance", inst.URL), zap.Error(err))
 	}
-	if err := json.Unmarshal(body, &props); err != nil || props.Modalities == nil {
-		return nil
-	}
-	inputs := []string{"text"}
-	if props.Modalities.Vision {
-		inputs = append(inputs, "image")
-	}
-	if props.Modalities.Audio {
-		inputs = append(inputs, "audio")
-	}
-	if props.Modalities.Video {
-		inputs = append(inputs, "video")
-	}
-	return inputs
 }
 
-// probe issues one bounded out-of-band GET and returns the body of a successful response.
+// probe issues one bounded out-of-band request and returns the body of a successful response.
 func (f *Frontend) probe(ctx context.Context, p *backend.Pool, inst *backend.Instance, breq *schema.BackendRequest) ([]byte, bool) {
 	probeCtx, cancel := context.WithTimeout(ctx, modelsProbeTimeout)
 	defer cancel()
@@ -349,13 +387,6 @@ func (f *Frontend) probe(ctx context.Context, p *backend.Pool, inst *backend.Ins
 		return nil, false
 	}
 	return body, true
-}
-
-func withText(inputs []string) []string {
-	if slices.Contains(inputs, "text") {
-		return slices.Clone(inputs)
-	}
-	return append([]string{"text"}, inputs...)
 }
 
 // selectModel picks the backend ModelInfo entry that corresponds to the pool's configured model name. It first

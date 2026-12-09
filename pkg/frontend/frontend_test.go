@@ -260,52 +260,82 @@ func TestServer_ListModels_ConfiguredInputs(t *testing.T) {
 	}
 	body := listOnePool(t, config.PoolConfig{Model: "chat-model", Schema: config.SchemaVLLM, Inputs: []string{"image"}}, vllm)
 	assert.Contains(t, body, `"max_model_len":262144`)
+	assert.Contains(t, body, `"context_length":262144`)
+	assert.Contains(t, body, `"top_provider":{"context_length":262144}`)
 	assert.Contains(t, body, `"architecture":{"input_modalities":["text","image"]}`)
 
 	body = listOnePool(t, config.PoolConfig{Model: "chat-model", Schema: config.SchemaVLLM}, vllm)
 	assert.NotContains(t, body, `"architecture"`)
+
+	body = listOnePool(t, config.PoolConfig{Model: "chat-model", Schema: config.SchemaVLLM, ContextLength: 32768, MaxCompletionTokens: 8192}, vllm)
+	assert.Contains(t, body, `"context_length":32768`)
+	assert.Contains(t, body, `"top_provider":{"context_length":32768,"max_completion_tokens":8192}`)
+	assert.Contains(t, body, `"max_model_len":262144`)
 }
 
-func TestServer_ListModels_LlamaCPPPropsInputs(t *testing.T) {
+func TestServer_ListModels_LlamaCPPProps(t *testing.T) {
 	var propsQuery string
+	props := `{"default_generation_settings":{"n_ctx":65536,"params":{"temperature":0.8,"top_k":40,"typical_p":1,"n_predict":-1,"samplers":["top_k","temperature"],"grammar":""}},"modalities":{"vision":true,"audio":false}}`
 	llama := func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/v1/models":
-			_, _ = w.Write([]byte(`{"object":"list","data":[{"id":"chat-model","object":"model","owned_by":"llamacpp"}]}`))
+			_, _ = w.Write([]byte(`{"object":"list","data":[{"id":"chat-model-q8_0","aliases":["chat-model"],"object":"model","owned_by":"llamacpp","meta":{"n_ctx":262144}}]}`))
 		case "/props":
 			propsQuery = r.URL.RawQuery
-			_, _ = w.Write([]byte(`{"modalities":{"vision":true,"audio":false}}`))
+			_, _ = w.Write([]byte(props))
 		default:
 			http.NotFound(w, r)
 		}
 	}
 	body := listOnePool(t, config.PoolConfig{Model: "chat-model", Schema: config.SchemaLlamaCPP}, llama)
+	assert.Equal(t, "autoload=false&model=chat-model-q8_0", propsQuery)
+	assert.Contains(t, body, `"context_length":65536`)
 	assert.Contains(t, body, `"input_modalities":["text","image"]`)
-	assert.Equal(t, "autoload=false&model=chat-model", propsQuery)
+	assert.Contains(t, body, `"default_parameters":{"max_tokens":-1,"samplers":["top_k","temperature"],"temperature":0.8,"top_k":40,"typical_p":1}`)
+	assert.Contains(t, body, `"n_ctx":262144`)
 
 	body = listOnePool(t, config.PoolConfig{Model: "chat-model", Schema: config.SchemaLlamaCPP, Inputs: []string{"text"}}, llama)
 	assert.Contains(t, body, `"input_modalities":["text"]`)
 }
 
 func TestServer_ListModels_LlamaCPPModelsInputs(t *testing.T) {
-	propsCalled := false
 	llama := func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/v1/models":
-			_, _ = w.Write([]byte(`{"object":"list","data":[{"id":"chat-model","object":"model","owned_by":"llamacpp","architecture":{"input_modalities":["text","image"],"output_modalities":["text"]}}]}`))
+			_, _ = w.Write([]byte(`{"object":"list","data":[{"id":"chat-model","object":"model","owned_by":"llamacpp","architecture":{"input_modalities":["text","image"],"output_modalities":["text"]},"meta":{"n_ctx":8192}}]}`))
 		case "/props":
-			propsCalled = true
-			http.NotFound(w, r)
+			_, _ = w.Write([]byte(`{"modalities":{"vision":false}}`))
 		default:
 			http.NotFound(w, r)
 		}
 	}
 	body := listOnePool(t, config.PoolConfig{Model: "chat-model", Schema: config.SchemaLlamaCPP}, llama)
 	assert.Contains(t, body, `"architecture":{"input_modalities":["text","image"],"output_modalities":["text"]}`)
-	assert.False(t, propsCalled)
+	assert.Contains(t, body, `"context_length":8192`)
 
 	body = listOnePool(t, config.PoolConfig{Model: "chat-model", Schema: config.SchemaLlamaCPP, Inputs: []string{"text"}}, llama)
 	assert.Contains(t, body, `"architecture":{"input_modalities":["text"],"output_modalities":["text"]}`)
+}
+
+func TestServer_ListModels_OllamaShow(t *testing.T) {
+	var showBody string
+	ollama := func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/tags":
+			_, _ = w.Write([]byte(`{"models":[{"name":"llava:7b","modified_at":"2026-01-01T00:00:00Z"}]}`))
+		case "/api/show":
+			b, _ := io.ReadAll(r.Body)
+			showBody = string(b)
+			_, _ = w.Write([]byte(`{"capabilities":["completion","vision"],"model_info":{"llama.context_length":32768},"parameters":"num_ctx 4096\ntemperature 0.7\nstop \"</s>\"\nnum_predict 512"}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}
+	body := listOnePool(t, config.PoolConfig{Model: "llava:7b", Schema: config.SchemaOllama}, ollama)
+	assert.JSONEq(t, `{"model":"llava:7b"}`, showBody)
+	assert.Contains(t, body, `"context_length":4096`)
+	assert.Contains(t, body, `"input_modalities":["text","image"]`)
+	assert.Contains(t, body, `"default_parameters":{"max_tokens":512,"temperature":0.7}`)
 }
 
 func TestServer_AuthRequired(t *testing.T) {

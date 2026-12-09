@@ -318,6 +318,14 @@ pools:
 
 	_, err = Load(writeTempConfig(t, pool("embeddings", "[text]")))
 	assert.ErrorContains(t, err, "inputs are only supported on chat_completions pools")
+
+	cfg, err = Load(writeTempConfig(t, pool("chat_completions", "[]\n    context_length: 32768\n    max_completion_tokens: 8192")))
+	assert.NoError(t, err)
+	assert.Equal(t, 32768, cfg.Pools[0].ContextLength)
+	assert.Equal(t, 8192, cfg.Pools[0].MaxCompletionTokens)
+
+	_, err = Load(writeTempConfig(t, pool("chat_completions", "[]\n    context_length: -1")))
+	assert.ErrorContains(t, err, "must be >= 0")
 }
 
 func TestLoad_Parameters_LlamaCPPOnlyKeyRejectedOnOpenAI(t *testing.T) {

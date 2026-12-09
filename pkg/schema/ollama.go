@@ -102,9 +102,9 @@ func (*OllamaTranslator) ChatBackendRequest(req *ChatRequest) (*BackendRequest, 
 	if f, ok := ollamaFormatFromResponseFormat(req.ResponseFormat); ok {
 		o.Format = f
 	}
-	if req.ReasoningEffort != "" {
-		tr := true
-		o.Think = &tr
+	if p := req.reasoningPlan(); p.set {
+		think := !p.off
+		o.Think = &think
 	}
 
 	names := map[string]string{}

@@ -94,8 +94,8 @@ func (*OpenAITranslator) ModelsBackendRequest() (*BackendRequest, error) {
 	return &BackendRequest{Method: http.MethodGet, Path: "/v1/models"}, nil
 }
 
-// ModelsResponseFromBytes parses `{"data":[{id, object, created, owned_by, meta, ...}]}`. Unknown top-level fields
-// on each entry (e.g., llama.cpp's `meta`) round-trip through ModelInfo.Meta.
+// ModelsResponseFromBytes parses `{"data":[{id, object, created, owned_by, meta, ...}]}`. llama.cpp's `meta` and
+// vLLM's `max_model_len` round-trip, and also fill context_length.
 func (*OpenAITranslator) ModelsResponseFromBytes(body []byte) ([]ModelInfo, error) {
 	var wrapper struct {
 		Data []ModelInfo `json:"data"`
@@ -103,8 +103,18 @@ func (*OpenAITranslator) ModelsResponseFromBytes(body []byte) ([]ModelInfo, erro
 	if err := json.Unmarshal(body, &wrapper); err != nil {
 		return nil, fmt.Errorf("parse models response: %w", err)
 	}
+	for i := range wrapper.Data {
+		fillOpenAIContextLength(&wrapper.Data[i])
+	}
 	return wrapper.Data, nil
 }
+
+// BackendStreamError is an error the backend sent as a stream event, for example llama.cpp data: {"error":{...}}.
+type BackendStreamError struct {
+	Body json.RawMessage
+}
+
+func (e *BackendStreamError) Error() string { return "backend stream error: " + string(e.Body) }
 
 // openAIStreamReader re-emits backend SSE data frames as canonical ChatStreamChunk values.
 // normalize, when set, rewrites each payload before it is decoded. The vLLM schema uses it.
@@ -133,6 +143,12 @@ func (r *openAIStreamReader) Next() ([][]byte, bool, error) {
 		data := bytes.TrimSpace(ev.Data)
 		if bytes.Equal(data, []byte("[DONE]")) {
 			return nil, true, nil
+		}
+		var probe struct {
+			Error json.RawMessage `json:"error"`
+		}
+		if json.Unmarshal(data, &probe) == nil && len(probe.Error) > 0 && string(probe.Error) != "null" {
+			return nil, false, &BackendStreamError{Body: data}
 		}
 		if r.normalize != nil {
 			data, err = r.normalize(data)

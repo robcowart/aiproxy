@@ -29,6 +29,19 @@ func NewForwarder(log *zap.Logger, m *metrics.Metrics) *Forwarder {
 	return &Forwarder{log: log, metrics: m}
 }
 
+type requestIDKey struct{}
+
+// WithRequestID returns a copy of ctx with the client request id. Do sends it to the backend as X-Request-Id.
+func WithRequestID(ctx context.Context, id string) context.Context {
+	return context.WithValue(ctx, requestIDKey{}, id)
+}
+
+// RequestID returns the request id stored by WithRequestID, or "".
+func RequestID(ctx context.Context) string {
+	id, _ := ctx.Value(requestIDKey{}).(string)
+	return id
+}
+
 // Do issues breq to inst and returns the response along with a finish closure. The caller is responsible for closing
 // resp.Body and for invoking finish(usage) exactly once — typically via defer — to emit the backend-request access-log
 // line. Pass the parsed *schema.Usage when available (nil otherwise); when non-nil, prompt_tokens and completion_tokens
@@ -58,6 +71,10 @@ func (f *Forwarder) Do(ctx context.Context, pool *Pool, inst *Instance, breq *sc
 	if inst.APIKey != "" {
 		req.Header.Set("Authorization", "Bearer "+inst.APIKey)
 	}
+	reqID := RequestID(ctx)
+	if reqID != "" && req.Header.Get("X-Request-Id") == "" {
+		req.Header.Set("X-Request-Id", reqID)
+	}
 
 	start := time.Now()
 	if f.metrics != nil {
@@ -70,6 +87,7 @@ func (f *Forwarder) Do(ctx context.Context, pool *Pool, inst *Instance, breq *sc
 	durMs := float64(dur.Nanoseconds()) / float64(time.Millisecond)
 	if err != nil {
 		f.log.Warn("backend request failed",
+			zap.String("request_id", reqID),
 			zap.String("pool", pool.Model),
 			zap.String("instance", inst.URL),
 			zap.String("path", breq.Path),
@@ -94,6 +112,7 @@ func (f *Forwarder) Do(ctx context.Context, pool *Pool, inst *Instance, breq *sc
 		}
 		finished = true
 		fields := []zap.Field{
+			zap.String("request_id", reqID),
 			zap.String("pool", pool.Model),
 			zap.String("instance", inst.URL),
 			zap.String("method", breq.Method),

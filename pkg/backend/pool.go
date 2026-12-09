@@ -26,6 +26,9 @@ type Pool struct {
 	Sessions   *SessionMap
 	Parameters map[string]any
 	Inputs     []string
+	// ContextLength and MaxCompletionTokens override the advertised limits when > 0.
+	ContextLength       int
+	MaxCompletionTokens int
 
 	rrCounter atomic.Uint64
 }
@@ -54,6 +57,9 @@ func NewPool(p config.PoolConfig, tr schema.Translator) (*Pool, error) {
 		Sessions:   NewSessionMap(p.SessionTimeoutDuration()),
 		Parameters: p.Parameters,
 		Inputs:     p.Inputs,
+
+		ContextLength:       p.ContextLength,
+		MaxCompletionTokens: p.MaxCompletionTokens,
 	}, nil
 }
 

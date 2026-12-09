@@ -30,8 +30,6 @@ func requireAPIKey(proxyKey string, pathsSkipped map[string]bool, next http.Hand
 }
 
 func writeUnauthorized(w http.ResponseWriter, detail string) {
-	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("WWW-Authenticate", `Bearer realm="aiproxy"`)
-	w.WriteHeader(http.StatusUnauthorized)
-	_, _ = w.Write([]byte(`{"error":{"type":"invalid_api_key","message":"` + detail + `"}}`))
+	writeError(w, http.StatusUnauthorized, "invalid_api_key", detail)
 }

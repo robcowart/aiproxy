@@ -189,7 +189,7 @@ func TestGoogleTranslator_Models(t *testing.T) {
 	assert.NoError(t, err)
 	assert.Equal(t, "/v1beta/models", breq.Path)
 
-	body := []byte(`{"models":[{"name":"models/gemini-1.5-pro","version":"001","displayName":"Gemini 1.5 Pro","inputTokenLimit":1048576,"supportedGenerationMethods":["generateContent"]}]}`)
+	body := []byte(`{"models":[{"name":"models/gemini-1.5-pro","version":"001","displayName":"Gemini 1.5 Pro","inputTokenLimit":1048576,"outputTokenLimit":8192,"temperature":1,"topP":0.95,"topK":64,"supportedGenerationMethods":["generateContent"]}]}`)
 	models, err := tr.ModelsResponseFromBytes(body)
 	assert.NoError(t, err)
 	assert.Len(t, models, 1)
@@ -197,4 +197,7 @@ func TestGoogleTranslator_Models(t *testing.T) {
 	assert.Equal(t, "google", models[0].OwnedBy)
 	assert.Contains(t, string(models[0].Meta), `"name":"models/gemini-1.5-pro"`)
 	assert.Contains(t, string(models[0].Meta), `"inputTokenLimit":1048576`)
+	assert.Equal(t, 1048576, models[0].ContextLength)
+	assert.Equal(t, &ModelTopProvider{MaxCompletionTokens: 8192}, models[0].TopProvider)
+	assert.Equal(t, map[string]any{"temperature": 1.0, "top_p": 0.95, "top_k": 64}, models[0].DefaultParameters)
 }

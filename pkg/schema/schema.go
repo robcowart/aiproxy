@@ -79,6 +79,12 @@ type ChatRequest struct {
 	IncludeReasoning   *bool           `json:"include_reasoning,omitempty"`
 	ChatTemplateKwargs json.RawMessage `json:"chat_template_kwargs,omitempty"`
 	StreamOptions      json.RawMessage `json:"stream_options,omitempty"`
+	// Reasoning is the OpenRouter reasoning object. Translators map it to native controls, except openai, which
+	// forwards it.
+	Reasoning *Reasoning `json:"reasoning,omitempty"`
+	// Models is the OpenRouter fallback list. The frontend uses it and clears it before translation.
+	Models []string `json:"models,omitempty"`
+	Extra  Extra    `json:"-"`
 }
 
 // NormalizeChatRequest copies a vLLM-style message reasoning field into reasoning_content.
@@ -109,6 +115,7 @@ type Message struct {
 	// the assistant message. Anthropic stores signed thinking blocks. Google stores
 	// thought signatures aligned with tool calls.
 	ProviderState json.RawMessage `json:"provider_state,omitempty"`
+	Extra         Extra           `json:"-"`
 }
 
 // ChatResponse is the canonical OpenAI /v1/chat/completions non-stream body. Timings is llama.cpp's timings object.
@@ -122,6 +129,7 @@ type ChatResponse struct {
 	Choices           []ChatChoice    `json:"choices"`
 	Usage             *Usage          `json:"usage,omitempty"`
 	Timings           json.RawMessage `json:"timings,omitempty"`
+	Extra             Extra           `json:"-"`
 }
 
 // ChatChoice is a single completion choice.
@@ -130,6 +138,7 @@ type ChatChoice struct {
 	Message      Message         `json:"message"`
 	FinishReason string          `json:"finish_reason"`
 	Logprobs     json.RawMessage `json:"logprobs,omitempty"`
+	Extra        Extra           `json:"-"`
 }
 
 // ChatStreamChunk is the canonical streamed delta payload. Timings is llama.cpp's timings object.
@@ -143,6 +152,7 @@ type ChatStreamChunk struct {
 	Choices           []ChatStreamChoice `json:"choices"`
 	Usage             *Usage             `json:"usage,omitempty"`
 	Timings           json.RawMessage    `json:"timings,omitempty"`
+	Extra             Extra              `json:"-"`
 }
 
 // ChatStreamChoice is one choice within a streamed chunk.
@@ -151,6 +161,7 @@ type ChatStreamChoice struct {
 	Delta        Delta           `json:"delta"`
 	FinishReason string          `json:"finish_reason,omitempty"`
 	Logprobs     json.RawMessage `json:"logprobs,omitempty"`
+	Extra        Extra           `json:"-"`
 }
 
 // Delta carries a streamed partial message.
@@ -162,6 +173,7 @@ type Delta struct {
 	// ProviderState is the same opaque blob as Message.ProviderState. Streaming
 	// translators attach it to the chunk that carries finish_reason.
 	ProviderState json.RawMessage `json:"provider_state,omitempty"`
+	Extra         Extra           `json:"-"`
 }
 
 // Usage reports token accounting. The *TokensDetails fields are kept as json.RawMessage so that backend-specific
@@ -172,6 +184,7 @@ type Usage struct {
 	TotalTokens             int             `json:"total_tokens"`
 	PromptTokensDetails     json.RawMessage `json:"prompt_tokens_details,omitempty"`
 	CompletionTokensDetails json.RawMessage `json:"completion_tokens_details,omitempty"`
+	Extra                   Extra           `json:"-"`
 }
 
 func cachedTokensJSON(n int) json.RawMessage {
@@ -206,22 +219,32 @@ func reasoningTokensJSON(n int) json.RawMessage {
 // llama.cpp) advertise alongside `id`, so the frontend can match a pool's configured model name even when the backend
 // reports a quantization-suffixed canonical id.
 type ModelInfo struct {
-	ID      string          `json:"id"`
-	Aliases []string        `json:"aliases,omitempty"`
-	Object  string          `json:"object,omitempty"`
-	Created int64           `json:"created,omitempty"`
-	OwnedBy string          `json:"owned_by,omitempty"`
-	Meta    json.RawMessage `json:"meta,omitempty"`
-	// MaxModelLen is vLLM's context length.
-	MaxModelLen  int                `json:"max_model_len,omitempty"`
-	Architecture *ModelArchitecture `json:"architecture,omitempty"`
+	ID      string   `json:"id"`
+	Aliases []string `json:"aliases,omitempty"`
+	Object  string   `json:"object,omitempty"`
+	Created int64    `json:"created,omitempty"`
+	OwnedBy string   `json:"owned_by,omitempty"`
+	// ContextLength is the most tokens one request may use, as the server is configured to serve it. The normalized
+	// fields follow the OpenRouter models listing.
+	ContextLength     int                `json:"context_length,omitempty"`
+	Architecture      *ModelArchitecture `json:"architecture,omitempty"`
+	TopProvider       *ModelTopProvider  `json:"top_provider,omitempty"`
+	DefaultParameters map[string]any     `json:"default_parameters,omitempty"`
+	// MaxModelLen is vLLM's context length, passed through as sent.
+	MaxModelLen int             `json:"max_model_len,omitempty"`
+	Meta        json.RawMessage `json:"meta,omitempty"`
 }
 
-// ModelArchitecture follows the OpenRouter models listing, which llama.cpp also sends. Modalities are text, image,
-// audio and video.
+// ModelArchitecture lists the modalities a model reads and writes: text, image, audio and video.
 type ModelArchitecture struct {
 	InputModalities  []string `json:"input_modalities,omitempty"`
 	OutputModalities []string `json:"output_modalities,omitempty"`
+}
+
+// ModelTopProvider holds the limits of the backend that serves the model.
+type ModelTopProvider struct {
+	ContextLength       int `json:"context_length,omitempty"`
+	MaxCompletionTokens int `json:"max_completion_tokens,omitempty"`
 }
 
 // EmbeddingsRequest is the canonical /v1/embeddings request body.
@@ -231,6 +254,7 @@ type EmbeddingsRequest struct {
 	EncodingFormat string          `json:"encoding_format,omitempty"`
 	Dimensions     *int            `json:"dimensions,omitempty"`
 	User           string          `json:"user,omitempty"`
+	Extra          Extra           `json:"-"`
 }
 
 // EmbeddingsResponse is the canonical /v1/embeddings response body.
@@ -239,6 +263,7 @@ type EmbeddingsResponse struct {
 	Data   []EmbeddingItem `json:"data"`
 	Model  string          `json:"model"`
 	Usage  *Usage          `json:"usage,omitempty"`
+	Extra  Extra           `json:"-"`
 }
 
 // EmbeddingItem is a single embedding vector in the response data array.
@@ -255,6 +280,7 @@ type RerankRequest struct {
 	Documents       []string `json:"documents"`
 	TopN            *int     `json:"top_n,omitempty"`
 	ReturnDocuments *bool    `json:"return_documents,omitempty"`
+	Extra           Extra    `json:"-"`
 }
 
 // RerankResponse is the canonical rerank response body.

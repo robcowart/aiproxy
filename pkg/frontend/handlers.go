@@ -8,12 +8,57 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"slices"
 	"time"
 
 	"github.com/robcowart/aiproxy/pkg/backend"
 	"github.com/robcowart/aiproxy/pkg/config"
 	"github.com/robcowart/aiproxy/pkg/schema"
 )
+
+// chatAttempt is one pool tried for a chat request.
+type chatAttempt struct {
+	pool     *backend.Pool
+	inst     *backend.Instance
+	req      schema.ChatRequest
+	optedOut bool
+	breq     *schema.BackendRequest
+}
+
+// chatFailure is a failed chat attempt. retry means the next model in the fallback list may still succeed.
+type chatFailure struct {
+	status int
+	code   string
+	msg    string
+	body   []byte
+	retry  bool
+}
+
+func (c *chatFailure) object() json.RawMessage {
+	if c.body != nil {
+		return backendErrorObject(c.status, c.body)
+	}
+	return errorObject(c.status, c.code, c.msg)
+}
+
+func (c *chatFailure) write(w http.ResponseWriter) {
+	if c.body != nil {
+		proxyError(w, c.status, c.body)
+		return
+	}
+	writeError(w, c.status, c.code, c.msg)
+}
+
+// chatCandidates returns model followed by the OpenRouter models fallback list, without blanks or repeats.
+func chatCandidates(req *schema.ChatRequest) []string {
+	var out []string
+	for _, m := range append([]string{req.Model}, req.Models...) {
+		if m != "" && !slices.Contains(out, m) {
+			out = append(out, m)
+		}
+	}
+	return out
+}
 
 func (f *Frontend) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 	var req schema.ChatRequest
@@ -22,59 +67,137 @@ func (f *Frontend) handleChatCompletions(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	schema.NormalizeChatRequest(&req)
-	pool := f.resolvePool(w, req.Model, config.EndpointChatCompletions)
-	if pool == nil {
+	candidates := chatCandidates(&req)
+	if len(candidates) == 0 {
+		writeError(w, http.StatusBadRequest, "invalid_request", "model is required")
 		return
 	}
+	req.Models = nil
 
-	sessionKey := sessionKey(r, pool.Model)
-	inst, err := pool.Pick(sessionKey)
-	if err != nil {
-		writeError(w, http.StatusServiceUnavailable, "no_backend", err.Error())
-		return
-	}
-	defer pool.Release(inst)
-
-	extras := pool.ApplyChatOverrides(&req)
-
-	clientOptedOut := false
-	if req.Stream {
-		normalized, optedOut, nerr := schema.NormalizeStreamOptions(req.StreamOptions)
-		if nerr != nil {
-			writeError(w, http.StatusBadRequest, "invalid_request", nerr.Error())
-			return
+	ctx := r.Context()
+	var sse *sseWriter
+	defer func() {
+		if sse != nil {
+			sse.close()
 		}
-		req.StreamOptions = normalized
-		clientOptedOut = optedOut
+	}()
+	var fail *chatFailure
+	for i, model := range candidates {
+		last := i == len(candidates)-1
+		a, fl := f.prepareChat(r, req, model)
+		if fl != nil {
+			fail = fl
+			if fl.retry && !last {
+				continue
+			}
+			break
+		}
+		switch {
+		case a.req.Stream && sse == nil:
+			var ok bool
+			if sse, ok = newSSEWriter(w); !ok {
+				a.pool.Release(a.inst)
+				writeError(w, http.StatusInternalServerError, "no_flusher", "streaming not supported")
+				return
+			}
+			sse.keepalive(f.keepalive)
+		case !a.req.Stream && sse != nil:
+			if !sse.beforeOpen(func() {}) {
+				a.pool.Release(a.inst)
+				sse.data(errorChunk(streamMeta{Model: model}, errorObject(http.StatusBadRequest, "invalid_request", "fallback model does not stream")))
+				return
+			}
+			sse.close()
+			sse = nil
+		}
+
+		start := time.Now()
+		resp, finish, err := f.fwd.Do(ctx, a.pool, a.inst, a.breq)
+		if err != nil {
+			a.pool.Release(a.inst)
+			fail = &chatFailure{status: http.StatusBadGateway, code: "backend_error", msg: err.Error(), retry: true}
+			if ctx.Err() != nil {
+				return
+			}
+			continue
+		}
+		if !last && (resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500) {
+			body, _ := io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			finish(nil)
+			a.pool.Release(a.inst)
+			f.observeClient(a.pool, "chat_completions", resp.StatusCode, start)
+			fail = &chatFailure{status: resp.StatusCode, body: body, retry: true}
+			continue
+		}
+		f.serveChat(ctx, w, sse, a, resp, finish, start)
+		_ = resp.Body.Close()
+		a.pool.Release(a.inst)
+		return
 	}
 
-	breq, err := pool.Translator.ChatBackendRequest(&req)
-	if errors.Is(err, schema.ErrUnsupportedContent) {
-		writeError(w, http.StatusBadRequest, "unsupported_content", err.Error())
+	if sse == nil {
+		fail.write(w)
 		return
 	}
+	if !sse.beforeOpen(func() { fail.write(w) }) {
+		sse.data(errorChunk(streamMeta{ID: backend.RequestID(ctx), Model: req.Model}, fail.object()))
+	}
+}
+
+// prepareChat resolves model to a pool and instance and builds the backend request. On success the caller must
+// release the instance.
+func (f *Frontend) prepareChat(r *http.Request, req schema.ChatRequest, model string) (*chatAttempt, *chatFailure) {
+	pool, fl := f.lookupPool(model, config.EndpointChatCompletions)
+	if fl != nil {
+		return nil, fl
+	}
+	inst, err := pool.Pick(sessionKey(r, pool.Model))
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "translate_request", err.Error())
-		return
+		return nil, &chatFailure{status: http.StatusServiceUnavailable, code: "no_backend", msg: err.Error(), retry: true}
+	}
+	a := &chatAttempt{pool: pool, inst: inst, req: req}
+	fl = f.buildChatRequest(a, model)
+	if fl != nil {
+		pool.Release(inst)
+		return nil, fl
+	}
+	return a, nil
+}
+
+func (f *Frontend) buildChatRequest(a *chatAttempt, model string) *chatFailure {
+	a.req.Model = model
+	extras := a.pool.ApplyChatOverrides(&a.req)
+	if a.req.Stream {
+		normalized, optedOut, err := schema.NormalizeStreamOptions(a.req.StreamOptions)
+		if err != nil {
+			return &chatFailure{status: http.StatusBadRequest, code: "invalid_request", msg: err.Error()}
+		}
+		a.req.StreamOptions = normalized
+		a.optedOut = optedOut
+	}
+	breq, err := a.pool.Translator.ChatBackendRequest(&a.req)
+	if errors.Is(err, schema.ErrUnsupportedContent) {
+		return &chatFailure{status: http.StatusBadRequest, code: "unsupported_content", msg: err.Error(), retry: true}
+	}
+	if err != nil {
+		return &chatFailure{status: http.StatusInternalServerError, code: "translate_request", msg: err.Error()}
 	}
 	if len(extras) > 0 {
-		merged, mergeErr := backend.MergeBodyExtras(breq.Body, extras)
-		if mergeErr != nil {
-			writeError(w, http.StatusInternalServerError, "translate_request", mergeErr.Error())
-			return
+		merged, err := backend.MergeBodyExtras(breq.Body, extras)
+		if err != nil {
+			return &chatFailure{status: http.StatusInternalServerError, code: "translate_request", msg: err.Error()}
 		}
 		breq.Body = merged
 	}
+	a.breq = breq
+	return nil
+}
 
-	ctx := r.Context()
-	if !req.Stream {
-		start := time.Now()
-		resp, finish, err := f.fwd.Do(ctx, pool, inst, breq)
-		if err != nil {
-			writeError(w, http.StatusBadGateway, "backend_error", err.Error())
-			return
-		}
-		defer resp.Body.Close()
+// serveChat writes the response of the attempt that is used, streamed or not.
+func (f *Frontend) serveChat(ctx context.Context, w http.ResponseWriter, sse *sseWriter, a *chatAttempt, resp *http.Response, finish func(*schema.Usage), start time.Time) {
+	pool, inst := a.pool, a.inst
+	if !a.req.Stream {
 		var loggedUsage *schema.Usage
 		defer func() { finish(loggedUsage) }()
 		f.observeClient(pool, "chat_completions", resp.StatusCode, start)
@@ -92,6 +215,7 @@ func (f *Frontend) handleChatCompletions(w http.ResponseWriter, r *http.Request)
 			writeError(w, http.StatusBadGateway, "translate_response", err.Error())
 			return
 		}
+		finishChatResponse(parsed, pool, a.req.ExcludeReasoning())
 		loggedUsage = parsed.Usage
 		f.observeTokens(pool, inst, "chat_completions", parsed.Usage)
 		recordUsage(w, parsed.Usage)
@@ -103,22 +227,45 @@ func (f *Frontend) handleChatCompletions(w http.ResponseWriter, r *http.Request)
 		f.metrics.StreamActive.WithLabelValues(pool.Model).Inc()
 		defer f.metrics.StreamActive.WithLabelValues(pool.Model).Dec()
 	}
-
-	resp, finish, err := f.fwd.Do(ctx, pool, inst, breq)
-	if err != nil {
-		writeError(w, http.StatusBadGateway, "backend_error", err.Error())
-		return
-	}
-	defer resp.Body.Close()
-
+	meta := streamMeta{ID: backend.RequestID(ctx), Model: a.req.Model}
 	if resp.StatusCode >= 400 {
 		body, _ := io.ReadAll(resp.Body)
-		proxyError(w, resp.StatusCode, body)
+		if !sse.beforeOpen(func() { proxyError(w, resp.StatusCode, body) }) {
+			sse.data(errorChunk(meta, backendErrorObject(resp.StatusCode, body)))
+		}
 		finish(nil)
 		return
 	}
+	f.streamChat(ctx, sse, w, a, resp.Body, meta, finish)
+}
 
-	f.streamChat(ctx, w, pool, inst, resp.Body, clientOptedOut, finish)
+// finishChatResponse sets the OpenRouter provider field and drops reasoning the client excluded.
+func finishChatResponse(resp *schema.ChatResponse, pool *backend.Pool, exclude bool) {
+	resp.Extra = resp.Extra.With("provider", string(pool.Schema))
+	if exclude {
+		for i := range resp.Choices {
+			resp.Choices[i].Message.ReasoningContent = ""
+		}
+	}
+}
+
+// finishChatChunk is finishChatResponse for one stream chunk.
+func finishChatChunk(c []byte, pool *backend.Pool, exclude bool) []byte {
+	var chunk schema.ChatStreamChunk
+	if json.Unmarshal(c, &chunk) != nil {
+		return c
+	}
+	chunk.Extra = chunk.Extra.With("provider", string(pool.Schema))
+	if exclude {
+		for i := range chunk.Choices {
+			chunk.Choices[i].Delta.ReasoningContent = ""
+		}
+	}
+	out, err := json.Marshal(chunk)
+	if err != nil {
+		return c
+	}
+	return out
 }
 
 func (f *Frontend) handleEmbeddings(w http.ResponseWriter, r *http.Request) {
@@ -416,16 +563,23 @@ func writeTranslateErr(w http.ResponseWriter, err error) bool {
 // resolvePool looks up the backend pool for model and verifies it serves endpoint. On mismatch it writes the
 // appropriate error response (404 for unknown model, 400 for wrong endpoint) and returns nil.
 func (f *Frontend) resolvePool(w http.ResponseWriter, model string, endpoint config.EndpointType) *backend.Pool {
-	pool, ok := f.pools.Get(model)
-	if !ok {
-		writeError(w, http.StatusNotFound, "model_not_found", "unknown model: "+model)
-		return nil
-	}
-	if pool.Endpoint != endpoint {
-		writeError(w, http.StatusBadRequest, "wrong_endpoint", fmt.Sprintf("model %q serves %s", model, pool.Endpoint))
+	pool, fl := f.lookupPool(model, endpoint)
+	if fl != nil {
+		fl.write(w)
 		return nil
 	}
 	return pool
+}
+
+func (f *Frontend) lookupPool(model string, endpoint config.EndpointType) (*backend.Pool, *chatFailure) {
+	pool, ok := f.pools.Get(model)
+	if !ok {
+		return nil, &chatFailure{status: http.StatusNotFound, code: "model_not_found", msg: "unknown model: " + model, retry: true}
+	}
+	if pool.Endpoint != endpoint {
+		return nil, &chatFailure{status: http.StatusBadRequest, code: "wrong_endpoint", msg: fmt.Sprintf("model %q serves %s", model, pool.Endpoint), retry: true}
+	}
+	return pool, nil
 }
 
 // doAndRead forwards a simple request-response backend call. On success it returns the response body and a finish
@@ -505,25 +659,16 @@ func sessionKey(r *http.Request, poolName string) string {
 // streamChat pipes a backend SSE chat stream through the pool's translator and writes canonical OpenAI SSE frames to
 // the response. Every chunk is probed for Usage (last-wins across the stream); all three built-in translators emit
 // cumulative final-chunk usage, so last-wins is correct. A canonical usage-only chunk (choices empty, usage populated)
-// is forwarded to the client only when clientOptedOut is false; either way the observed Usage is recorded on the access
+// is forwarded to the client unless the client opted out; either way the observed Usage is recorded on the access
 // log recorder and token counters after the stream closes. finish (from Forwarder.Do) is invoked when the stream
-// terminates so the backend access-log line includes the final prompt_tokens/completion_tokens.
-func (f *Frontend) streamChat(ctx context.Context, w http.ResponseWriter, pool *backend.Pool, inst *backend.Instance, body io.ReadCloser, clientOptedOut bool, finish func(*schema.Usage)) {
-	flusher, ok := w.(http.Flusher)
-	if !ok {
-		writeError(w, http.StatusInternalServerError, "no_flusher", "streaming not supported")
-		finish(nil)
-		return
-	}
-	w.Header().Set("Content-Type", "text/event-stream")
-	w.Header().Set("Cache-Control", "no-cache")
-	w.Header().Set("Connection", "keep-alive")
-	w.Header().Set("X-Accel-Buffering", "no")
-	w.WriteHeader(http.StatusOK)
-
+// terminates so the backend access-log line includes the final prompt_tokens/completion_tokens. A failure ends the
+// stream with an error chunk and no [DONE].
+func (f *Frontend) streamChat(ctx context.Context, sse *sseWriter, w http.ResponseWriter, a *chatAttempt, body io.ReadCloser, meta streamMeta, finish func(*schema.Usage)) {
+	pool, inst := a.pool, a.inst
+	exclude := a.req.ExcludeReasoning()
 	reader, err := pool.Translator.NewChatStreamReader(body)
 	if err != nil {
-		_ = writeSSEError(w, flusher, err)
+		sse.data(errorChunk(meta, errorObject(http.StatusBadGateway, "stream_error", err.Error())))
 		finish(nil)
 		return
 	}
@@ -546,42 +691,38 @@ func (f *Frontend) streamChat(ctx context.Context, w http.ResponseWriter, pool *
 		}
 		chunks, done, err := reader.Next()
 		if err != nil {
-			_ = writeSSEError(w, flusher, err)
+			var bse *schema.BackendStreamError
+			if errors.As(err, &bse) {
+				sse.data(errorChunk(meta, backendErrorObject(http.StatusBadGateway, bse.Body)))
+			} else {
+				sse.data(errorChunk(meta, errorObject(http.StatusBadGateway, "stream_error", err.Error())))
+			}
 			return
 		}
 		for _, c := range chunks {
 			var probe struct {
+				streamMeta
 				Choices []json.RawMessage `json:"choices"`
 				Usage   *schema.Usage     `json:"usage"`
 			}
-			if perr := json.Unmarshal(c, &probe); perr == nil && probe.Usage != nil {
-				lastUsage = probe.Usage
+			if perr := json.Unmarshal(c, &probe); perr == nil {
+				if probe.Usage != nil {
+					lastUsage = probe.Usage
+				}
+				if probe.ID != "" {
+					meta = probe.streamMeta
+				}
 			}
-			if clientOptedOut && len(probe.Choices) == 0 && probe.Usage != nil {
+			if a.optedOut && len(probe.Choices) == 0 && probe.Usage != nil {
 				continue
 			}
-			_, _ = fmt.Fprintf(w, "data: %s\n\n", c)
-			flusher.Flush()
+			sse.data(finishChatChunk(c, pool, exclude))
 		}
 		if done {
-			_, _ = io.WriteString(w, "data: [DONE]\n\n")
-			flusher.Flush()
+			sse.writeRaw("data: [DONE]\n\n")
 			return
 		}
 	}
-}
-
-func writeSSEError(w http.ResponseWriter, flusher http.Flusher, err error) error {
-	payload := map[string]any{
-		"error": map[string]string{
-			"type":    "stream_error",
-			"message": err.Error(),
-		},
-	}
-	b, _ := json.Marshal(payload)
-	_, werr := fmt.Fprintf(w, "data: %s\n\n", b)
-	flusher.Flush()
-	return werr
 }
 
 // writeJSON serializes v as a JSON response body.
@@ -589,31 +730,4 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(v)
-}
-
-// writeError writes an OpenAI-style error object.
-func writeError(w http.ResponseWriter, status int, typ, message string) {
-	writeJSON(w, status, map[string]any{
-		"error": map[string]string{
-			"type":    typ,
-			"message": message,
-		},
-	})
-}
-
-// proxyError forwards a backend error body to the client with the original status code. If body is not JSON, wrap it in
-// a standard error object.
-func proxyError(w http.ResponseWriter, status int, body []byte) {
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(status)
-	if json.Valid(body) {
-		_, _ = w.Write(body)
-		return
-	}
-	_ = json.NewEncoder(w).Encode(map[string]any{
-		"error": map[string]string{
-			"type":    "backend_error",
-			"message": string(body),
-		},
-	})
 }
