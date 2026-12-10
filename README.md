@@ -38,12 +38,17 @@ These routes are forwarded to the backend unchanged, to pools whose schema serve
 
 > `infill` is a byte-for-byte pass-through to llama.cpp's native [`/infill`](https://github.com/ggml-org/llama.cpp/blob/master/tools/server/README.md#post-infill-for-code-infilling) endpoint and is only valid with `schema: llamacpp`. Both the request body and the response body (including SSE stream frames) are forwarded unchanged so the wire shape matches llama.cpp exactly. Unlike the other routes there is no `/v1/` alias, no canonical OpenAI envelope, and no `data: [DONE]` sentinel on the stream.
 
+## Health and metrics
+
+`GET /health` and `GET /metrics` listen on `server.metrics_port` (default 9090). They use the same host and, when TLS is enabled, the same certificate as the API. They do not require `server.api_key`, and the API port does not serve them.
+
 ## Example `config.yaml`
 
 ```yaml
 server:
   host: '0.0.0.0'
   port: 8080
+  metrics_port: 9090  # /health and /metrics; no API key
   api_key: '012345678901234567890123456789'
 
   # TLS/HTTPS Configuration (optional)
@@ -144,4 +149,5 @@ services:
       - ./config.yaml:/etc/aiproxy/config.yaml:ro
     ports:
       - 8080:8080/tcp
+      - 9090:9090/tcp
 ```

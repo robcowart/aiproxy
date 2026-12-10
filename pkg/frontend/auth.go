@@ -7,7 +7,7 @@ import (
 )
 
 // requireAPIKey returns an http.Handler that enforces Bearer token auth against the configured proxy API key. Requests
-// whose path is listed in pathsSkipped (e.g., "/health", "/metrics") bypass authentication.
+// whose path is listed in pathsSkipped bypass authentication. A nil map skips nothing.
 func requireAPIKey(proxyKey string, pathsSkipped map[string]bool, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if pathsSkipped[r.URL.Path] {

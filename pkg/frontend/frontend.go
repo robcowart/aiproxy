@@ -1,5 +1,6 @@
 // Package frontend implements the client-facing HTTP server: OpenAI-compatible routes, authentication, structured
-// request logs, Prometheus metrics surfacing, and SSE streaming passthrough for chat completions.
+// request logs, a separate listener for health and Prometheus metrics, and SSE streaming passthrough for chat
+// completions.
 package frontend
 
 import (
@@ -10,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"slices"
 	"sort"
@@ -43,6 +45,7 @@ type Frontend struct {
 	log     *zap.Logger
 	metrics *metrics.Metrics
 	handler http.Handler
+	observe http.Handler
 
 	keepalive time.Duration
 
@@ -65,67 +68,100 @@ func NewFrontend(cfg *config.Config, pools *backend.Registry, fwd *backend.Forwa
 		modelsCache: make(map[string]modelsCacheEntry),
 	}
 	f.handler = f.buildHandler()
+	f.observe = f.buildObserveHandler()
 	return f
 }
 
-// Handler returns the fully composed http.Handler (auth + logging + routes).
+// Handler returns the API handler (auth + logging + routes). It does not serve /health or /metrics.
 func (f *Frontend) Handler() http.Handler { return f.handler }
 
-// Addr returns the host:port string derived from config.
+// ObserveHandler returns the handler for GET /health and GET /metrics. It does not require the API key.
+func (f *Frontend) ObserveHandler() http.Handler { return f.observe }
+
+// Addr returns the API host:port string derived from config.
 func (f *Frontend) Addr() string {
 	return fmt.Sprintf("%s:%d", f.cfg.Server.Host, f.cfg.Server.Port)
+}
+
+// ObserveAddr returns the host:port string for /health and /metrics.
+func (f *Frontend) ObserveAddr() string {
+	return fmt.Sprintf("%s:%d", f.cfg.Server.Host, f.cfg.Server.MetricsPort)
 }
 
 // ShutdownTimeout bounds how long the server waits for in-flight requests to complete during graceful shutdown.
 const ShutdownTimeout = 10 * time.Second
 
-// ListenAndServe starts the HTTP(S) listener and blocks until ctx is cancelled or the listener fails. On ctx
-// cancellation the server is shut down gracefully within ShutdownTimeout.
+// ListenAndServe starts the API listener and the health/metrics listener, and blocks until ctx is cancelled or a
+// listener fails. Both ports are bound before either accepts a connection. On exit both servers are shut down
+// gracefully within ShutdownTimeout.
 func (f *Frontend) ListenAndServe(ctx context.Context) error {
-	httpSrv := &http.Server{
-		Addr:              f.Addr(),
-		Handler:           f.handler,
-		ReadHeaderTimeout: 10 * time.Second,
+	apiLn, err := net.Listen("tcp", f.Addr())
+	if err != nil {
+		return fmt.Errorf("api listener: %w", err)
 	}
-	if f.cfg.Server.TLS.Enabled {
-		httpSrv.TLSConfig = &tls.Config{MinVersion: tls.VersionTLS12}
+	obsLn, err := net.Listen("tcp", f.ObserveAddr())
+	if err != nil {
+		_ = apiLn.Close()
+		return fmt.Errorf("metrics listener: %w", err)
 	}
 
-	errCh := make(chan error, 1)
-	go func() {
-		f.log.Info("http listener starting",
-			zap.String("addr", httpSrv.Addr),
-			zap.Bool("tls", f.cfg.Server.TLS.Enabled))
-		if f.cfg.Server.TLS.Enabled {
-			errCh <- httpSrv.ListenAndServeTLS(f.cfg.Server.TLS.CertFile, f.cfg.Server.TLS.KeyFile)
-		} else {
-			errCh <- httpSrv.ListenAndServe()
-		}
-	}()
+	apiSrv := f.newHTTPServer(f.Addr(), f.handler)
+	obsSrv := f.newHTTPServer(f.ObserveAddr(), f.observe)
 
+	errCh := make(chan error, 2)
+	f.serve(errCh, apiSrv, apiLn, "api")
+	f.serve(errCh, obsSrv, obsLn, "metrics")
+
+	var serveErr error
 	select {
 	case <-ctx.Done():
 		f.log.Info("shutdown requested")
 	case err := <-errCh:
-		if err != nil && !errors.Is(err, http.ErrServerClosed) {
-			return fmt.Errorf("http listener: %w", err)
-		}
+		serveErr = err
 	}
 
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), ShutdownTimeout)
 	defer cancel()
-	if err := httpSrv.Shutdown(shutdownCtx); err != nil {
-		f.log.Warn("graceful shutdown error", zap.Error(err))
+	for _, srv := range []*http.Server{apiSrv, obsSrv} {
+		if err := srv.Shutdown(shutdownCtx); err != nil {
+			f.log.Warn("graceful shutdown error", zap.String("addr", srv.Addr), zap.Error(err))
+		}
 	}
-	return nil
+	return serveErr
+}
+
+func (f *Frontend) newHTTPServer(addr string, h http.Handler) *http.Server {
+	srv := &http.Server{
+		Addr:              addr,
+		Handler:           h,
+		ReadHeaderTimeout: 10 * time.Second,
+	}
+	if f.cfg.Server.TLS.Enabled {
+		srv.TLSConfig = &tls.Config{MinVersion: tls.VersionTLS12}
+	}
+	return srv
+}
+
+func (f *Frontend) serve(errCh chan<- error, srv *http.Server, ln net.Listener, name string) {
+	go func() {
+		f.log.Info("http listener starting",
+			zap.String("name", name),
+			zap.String("addr", srv.Addr),
+			zap.Bool("tls", f.cfg.Server.TLS.Enabled))
+		var err error
+		if f.cfg.Server.TLS.Enabled {
+			err = srv.ServeTLS(ln, f.cfg.Server.TLS.CertFile, f.cfg.Server.TLS.KeyFile)
+		} else {
+			err = srv.Serve(ln)
+		}
+		if err != nil && !errors.Is(err, http.ErrServerClosed) {
+			errCh <- fmt.Errorf("%s listener: %w", name, err)
+		}
+	}()
 }
 
 func (f *Frontend) buildHandler() http.Handler {
 	mux := http.NewServeMux()
-	mux.Handle("GET /health", http.HandlerFunc(f.handleHealth))
-	if f.metrics != nil {
-		mux.Handle("GET /metrics", f.metrics.Handler())
-	}
 	// /v1 is the OpenAI base, /api/v1 the OpenRouter base, and llama-server also serves the routes without a prefix.
 	for _, prefix := range []string{"/v1", "/api/v1", ""} {
 		mux.Handle("GET "+prefix+"/models", http.HandlerFunc(f.handleListModels))
@@ -144,11 +180,20 @@ func (f *Frontend) buildHandler() http.Handler {
 	mux.Handle("GET /props", http.HandlerFunc(f.handleProps))
 	mux.Handle("POST /infill", http.HandlerFunc(f.handleInfill))
 
-	skip := map[string]bool{"/health": true, "/metrics": true}
 	var h http.Handler = mux
-	h = requireAPIKey(f.cfg.Server.APIKey, skip, h)
+	h = requireAPIKey(f.cfg.Server.APIKey, nil, h)
 	h = f.requestLogger(h)
 	return h
+}
+
+// buildObserveHandler serves liveness and Prometheus metrics with no API key. It is bound to server.metrics_port.
+func (f *Frontend) buildObserveHandler() http.Handler {
+	mux := http.NewServeMux()
+	mux.Handle("GET /health", http.HandlerFunc(f.handleHealth))
+	if f.metrics != nil {
+		mux.Handle("GET /metrics", f.metrics.Handler())
+	}
+	return f.requestLogger(mux)
 }
 
 // requestLogger wraps h with a structured zap access log.

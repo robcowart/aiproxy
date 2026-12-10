@@ -54,6 +54,7 @@ func TestLoad_Valid(t *testing.T) {
 	cfg, err := Load(p)
 	assert.NoError(t, err)
 	assert.Equal(t, 8080, cfg.Server.Port)
+	assert.Equal(t, DefaultMetricsPort, cfg.Server.MetricsPort)
 	assert.Equal(t, "info", cfg.Log.Level)
 	assert.Equal(t, "json", cfg.Log.Format)
 	assert.Len(t, cfg.Pools, 2)
@@ -141,6 +142,56 @@ func TestLoad_EnvOverride(t *testing.T) {
 	cfg, err := Load(p)
 	assert.NoError(t, err)
 	assert.Equal(t, 9091, cfg.Server.Port)
+}
+
+func TestLoad_MetricsPort(t *testing.T) {
+	y := `
+server:
+  port: 8080
+  metrics_port: 9091
+  api_key: 'x'
+pools:
+  - model: 'm'
+    endpoint: 'chat_completions'
+    schema: 'llamacpp'
+    instances: [{ url: 'http://x:1', api_key: 'k' }]
+`
+	cfg, err := Load(writeTempConfig(t, y))
+	assert.NoError(t, err)
+	assert.Equal(t, 9091, cfg.Server.MetricsPort)
+}
+
+func TestLoad_MetricsPortCollidesWithAPIPort(t *testing.T) {
+	y := `
+server:
+  port: 9090
+  api_key: 'x'
+pools:
+  - model: 'm'
+    endpoint: 'chat_completions'
+    schema: 'llamacpp'
+    instances: [{ url: 'http://x:1', api_key: 'k' }]
+`
+	_, err := Load(writeTempConfig(t, y))
+	assert.Error(t, err)
+	assert.Contains(t, err.Error(), "metrics_port")
+}
+
+func TestLoad_MetricsPortInvalid(t *testing.T) {
+	y := `
+server:
+  port: 8080
+  metrics_port: 70000
+  api_key: 'x'
+pools:
+  - model: 'm'
+    endpoint: 'chat_completions'
+    schema: 'llamacpp'
+    instances: [{ url: 'http://x:1', api_key: 'k' }]
+`
+	_, err := Load(writeTempConfig(t, y))
+	assert.Error(t, err)
+	assert.Contains(t, err.Error(), "metrics_port")
 }
 
 func TestLoad_MissingAPIKey(t *testing.T) {

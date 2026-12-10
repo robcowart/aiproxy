@@ -2,12 +2,16 @@ package frontend
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/testutil"
@@ -32,7 +36,7 @@ func buildTestServer(t *testing.T, chatH, embH, rrH http.HandlerFunc) (http.Hand
 	return h, cleanup
 }
 
-func buildTestServerWithMetrics(t *testing.T, chatH, embH, rrH http.HandlerFunc) (http.Handler, *metrics.Metrics, func()) {
+func buildTestFrontend(t *testing.T, chatH, embH, rrH http.HandlerFunc) (*Frontend, *metrics.Metrics, func()) {
 	t.Helper()
 	chatSrv := httptest.NewServer(chatH)
 	embSrv := httptest.NewServer(embH)
@@ -77,7 +81,13 @@ func buildTestServerWithMetrics(t *testing.T, chatH, embH, rrH http.HandlerFunc)
 		embSrv.Close()
 		rrSrv.Close()
 	}
-	return srv.Handler(), m, cleanup
+	return srv, m, cleanup
+}
+
+func buildTestServerWithMetrics(t *testing.T, chatH, embH, rrH http.HandlerFunc) (http.Handler, *metrics.Metrics, func()) {
+	t.Helper()
+	fe, m, cleanup := buildTestFrontend(t, chatH, embH, rrH)
+	return fe.Handler(), m, cleanup
 }
 
 func TestServer_ListModels(t *testing.T) {
@@ -352,20 +362,111 @@ func TestServer_AuthRequired(t *testing.T) {
 	assert.Equal(t, http.StatusUnauthorized, w.Code)
 }
 
-func TestServer_HealthAndMetricsBypassAuth(t *testing.T) {
-	h, cleanup := buildTestServer(t,
+func TestServer_HealthAndMetricsOnObserveHandler(t *testing.T) {
+	fe, _, cleanup := buildTestFrontend(t,
 		func(w http.ResponseWriter, _ *http.Request) {},
 		func(w http.ResponseWriter, _ *http.Request) {},
 		func(w http.ResponseWriter, _ *http.Request) {},
 	)
 	defer cleanup()
 
+	obs := fe.ObserveHandler()
 	for _, path := range []string{"/health", "/metrics"} {
 		req := httptest.NewRequest(http.MethodGet, path, nil)
 		w := httptest.NewRecorder()
-		h.ServeHTTP(w, req)
-		assert.Equal(t, http.StatusOK, w.Code, "path=%s", path)
+		obs.ServeHTTP(w, req)
+		assert.Equal(t, http.StatusOK, w.Code, "observe path=%s", path)
 	}
+	health := httptest.NewRecorder()
+	obs.ServeHTTP(health, httptest.NewRequest(http.MethodGet, "/health", nil))
+	assert.JSONEq(t, `{"status":"ok"}`, health.Body.String())
+
+	api := fe.Handler()
+	for _, path := range []string{"/health", "/metrics"} {
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		w := httptest.NewRecorder()
+		api.ServeHTTP(w, req)
+		assert.Equal(t, http.StatusUnauthorized, w.Code, "api path=%s", path)
+
+		req = httptest.NewRequest(http.MethodGet, path, nil)
+		req.Header.Set("Authorization", "Bearer clientkey")
+		w = httptest.NewRecorder()
+		api.ServeHTTP(w, req)
+		assert.Equal(t, http.StatusNotFound, w.Code, "api path=%s", path)
+	}
+}
+
+func TestListenAndServe_SeparateMetricsPort(t *testing.T) {
+	fe, _, cleanup := buildTestFrontend(t,
+		func(w http.ResponseWriter, _ *http.Request) {},
+		func(w http.ResponseWriter, _ *http.Request) {},
+		func(w http.ResponseWriter, _ *http.Request) {},
+	)
+	defer cleanup()
+
+	apiPort := freePort(t)
+	metricsPort := freePort(t)
+	fe.cfg.Server.Host = "127.0.0.1"
+	fe.cfg.Server.Port = apiPort
+	fe.cfg.Server.MetricsPort = metricsPort
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	errCh := make(chan error, 1)
+	go func() { errCh <- fe.ListenAndServe(ctx) }()
+
+	metricsHealth := fmt.Sprintf("http://127.0.0.1:%d/health", metricsPort)
+	body := getUntil(t, metricsHealth)
+	assert.JSONEq(t, `{"status":"ok"}`, body)
+
+	apiHealth, err := http.Get(fmt.Sprintf("http://127.0.0.1:%d/health", apiPort))
+	assert.NoError(t, err)
+	assert.Equal(t, http.StatusUnauthorized, apiHealth.StatusCode)
+	apiHealth.Body.Close()
+
+	metricsModels, err := http.Get(fmt.Sprintf("http://127.0.0.1:%d/v1/models", metricsPort))
+	assert.NoError(t, err)
+	assert.Equal(t, http.StatusNotFound, metricsModels.StatusCode)
+	metricsModels.Body.Close()
+
+	cancel()
+	select {
+	case err := <-errCh:
+		assert.NoError(t, err)
+	case <-time.After(ShutdownTimeout + time.Second):
+		t.Fatal("shutdown timed out")
+	}
+}
+
+func freePort(t *testing.T) int {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	assert.NoError(t, err)
+	port := ln.Addr().(*net.TCPAddr).Port
+	assert.NoError(t, ln.Close())
+	return port
+}
+
+func getUntil(t *testing.T, url string) string {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	var last error
+	for time.Now().Before(deadline) {
+		resp, err := http.Get(url)
+		if err != nil {
+			last = err
+			time.Sleep(10 * time.Millisecond)
+			continue
+		}
+		b, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("GET %s: status %d body %s", url, resp.StatusCode, b)
+		}
+		return string(b)
+	}
+	t.Fatalf("GET %s: %v", url, last)
+	return ""
 }
 
 func TestServer_ChatCompletion_NonStream(t *testing.T) {

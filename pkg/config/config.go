@@ -48,12 +48,18 @@ type Config struct {
 	Pools  []PoolConfig `koanf:"pools"`
 }
 
+// DefaultMetricsPort is the port used for /health and /metrics when server.metrics_port is unset.
+const DefaultMetricsPort = 9090
+
 // ServerConfig describes the client-facing HTTP server.
 type ServerConfig struct {
 	Host   string    `koanf:"host"`
 	Port   int       `koanf:"port"`
 	APIKey string    `koanf:"api_key"`
 	TLS    TLSConfig `koanf:"tls"`
+	// MetricsPort is the TCP port for GET /health and GET /metrics. Those routes are not served on Port and do not
+	// require the API key. 0 means DefaultMetricsPort. The listener uses the same host and TLS settings as the API.
+	MetricsPort int `koanf:"metrics_port"`
 	// StreamKeepalive is the idle time in seconds after which a chat stream gets an SSE comment. 0 means 15, a negative
 	// value turns keepalives off.
 	StreamKeepalive int `koanf:"stream_keepalive"`
@@ -180,6 +186,15 @@ func (c *Config) Validate() error {
 	}
 	if c.Server.Port == 0 {
 		c.Server.Port = 8080
+	}
+	if c.Server.MetricsPort == 0 {
+		c.Server.MetricsPort = DefaultMetricsPort
+	}
+	if c.Server.MetricsPort < 1 || c.Server.MetricsPort > 65535 {
+		return fmt.Errorf("server.metrics_port: invalid port %d", c.Server.MetricsPort)
+	}
+	if c.Server.MetricsPort == c.Server.Port {
+		return fmt.Errorf("server.metrics_port must differ from server.port (%d)", c.Server.Port)
 	}
 	if c.Server.APIKey == "" {
 		return errors.New("server.api_key is required")
@@ -432,6 +447,7 @@ func (c *Config) LogEffective(log *zap.Logger) {
 		zap.Any("server", map[string]any{
 			"host":             c.Server.Host,
 			"port":             c.Server.Port,
+			"metrics_port":     c.Server.MetricsPort,
 			"api_key":          redact(c.Server.APIKey),
 			"tls":              c.Server.TLS,
 			"stream_keepalive": c.Server.StreamKeepaliveDuration().String(),
