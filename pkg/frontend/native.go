@@ -108,6 +108,10 @@ func (f *Frontend) handleNative(route nativeRoute) http.HandlerFunc {
 			return
 		}
 		defer pool.Release(inst)
+		noteTarget(w, pool, inst)
+		if route.params {
+			noteOverrides(w, pool)
+		}
 
 		breq := &schema.BackendRequest{Method: route.method, Path: route.path, Body: body}
 		if probe.Stream && route.name == completionsRoute.name {
@@ -135,6 +139,7 @@ func (f *Frontend) handleProps(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer pool.Release(inst)
+	noteTarget(w, pool, inst)
 	path := propsRoute.path
 	if len(q) > 0 {
 		path += "?" + q.Encode()

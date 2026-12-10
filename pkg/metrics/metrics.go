@@ -28,6 +28,11 @@ type Metrics struct {
 
 	SessionsActive *prometheus.GaugeVec
 	StreamActive   *prometheus.GaugeVec
+
+	RequestLogEntries    *prometheus.CounterVec
+	RequestLogDocuments  *prometheus.CounterVec
+	RequestLogQueueBytes prometheus.Gauge
+	RequestLogConnected  prometheus.Gauge
 }
 
 // New constructs a fresh metrics registry with all aiproxy collectors registered.
@@ -103,6 +108,26 @@ func New() *Metrics {
 			Name: "aiproxy_stream_active",
 			Help: "Active streaming responses per pool.",
 		}, []string{"pool"}),
+
+		RequestLogEntries: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "aiproxy_reqlog_entries_total",
+			Help: "Requests handed to the request log, labeled by result: queued, dropped (queue full or shutdown), indexed (main document written) or failed.",
+		}, []string{"result"}),
+
+		RequestLogDocuments: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "aiproxy_reqlog_documents_total",
+			Help: "Request log documents written, labeled by type (main or chunk) and result (indexed or failed).",
+		}, []string{"type", "result"}),
+
+		RequestLogQueueBytes: prometheus.NewGauge(prometheus.GaugeOpts{
+			Name: "aiproxy_reqlog_queue_bytes",
+			Help: "Estimated bytes of requests waiting to be written to the request log.",
+		}),
+
+		RequestLogConnected: prometheus.NewGauge(prometheus.GaugeOpts{
+			Name: "aiproxy_reqlog_connected",
+			Help: "1 when the request log cluster is reachable and its templates and policy are installed, 0 otherwise.",
+		}),
 	}
 
 	reg.MustRegister(
@@ -119,6 +144,10 @@ func New() *Metrics {
 		m.HealthChecks,
 		m.SessionsActive,
 		m.StreamActive,
+		m.RequestLogEntries,
+		m.RequestLogDocuments,
+		m.RequestLogQueueBytes,
+		m.RequestLogConnected,
 	)
 	return m
 }

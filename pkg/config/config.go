@@ -4,6 +4,7 @@ package config
 import (
 	"errors"
 	"fmt"
+	"net/netip"
 	"net/url"
 	"slices"
 	"strings"
@@ -43,9 +44,10 @@ const (
 
 // Config is the fully validated runtime configuration.
 type Config struct {
-	Server ServerConfig `koanf:"server"`
-	Log    LogConfig    `koanf:"log"`
-	Pools  []PoolConfig `koanf:"pools"`
+	Server     ServerConfig     `koanf:"server"`
+	Log        LogConfig        `koanf:"log"`
+	RequestLog RequestLogConfig `koanf:"request_log"`
+	Pools      []PoolConfig     `koanf:"pools"`
 }
 
 // DefaultMetricsPort is the port used for /health and /metrics when server.metrics_port is unset.
@@ -63,6 +65,26 @@ type ServerConfig struct {
 	// StreamKeepalive is the idle time in seconds after which a chat stream gets an SSE comment. 0 means 15, a negative
 	// value turns keepalives off.
 	StreamKeepalive int `koanf:"stream_keepalive"`
+	// TrustedProxies lists the IPs and CIDRs of reverse proxies whose X-Forwarded-For header gives the client address.
+	TrustedProxies []string `koanf:"trusted_proxies"`
+}
+
+// TrustedProxyPrefixes returns TrustedProxies as prefixes. A plain IP becomes a single-address prefix.
+func (s ServerConfig) TrustedProxyPrefixes() ([]netip.Prefix, error) {
+	out := make([]netip.Prefix, 0, len(s.TrustedProxies))
+	for _, v := range s.TrustedProxies {
+		if p, err := netip.ParsePrefix(v); err == nil {
+			out = append(out, p.Masked())
+			continue
+		}
+		a, err := netip.ParseAddr(v)
+		if err != nil {
+			return nil, fmt.Errorf("server.trusted_proxies: %q is not an IP or CIDR", v)
+		}
+		a = a.Unmap()
+		out = append(out, netip.PrefixFrom(a, a.BitLen()))
+	}
+	return out, nil
 }
 
 // StreamKeepaliveDuration returns the keepalive interval, or 0 when keepalives are off.
@@ -219,6 +241,12 @@ func (c *Config) Validate() error {
 		if c.Server.TLS.CertFile == "" || c.Server.TLS.KeyFile == "" {
 			return errors.New("server.tls.cert_file and server.tls.key_file are required when tls.enabled is true")
 		}
+	}
+	if _, err := c.Server.TrustedProxyPrefixes(); err != nil {
+		return err
+	}
+	if err := c.RequestLog.validate(); err != nil {
+		return err
 	}
 	if len(c.Pools) == 0 {
 		return errors.New("at least one pool must be configured")
@@ -451,11 +479,13 @@ func (c *Config) LogEffective(log *zap.Logger) {
 			"api_key":          redact(c.Server.APIKey),
 			"tls":              c.Server.TLS,
 			"stream_keepalive": c.Server.StreamKeepaliveDuration().String(),
+			"trusted_proxies":  c.Server.TrustedProxies,
 		}),
 		zap.Any("log", map[string]any{
 			"level":  c.Log.Level,
 			"format": c.Log.Format,
 		}),
+		zap.Any("request_log", c.RequestLog.redacted()),
 		zap.Any("pools", redactedPools),
 	)
 }

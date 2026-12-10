@@ -13,9 +13,51 @@ server:
 
   # stream_keepalive: 15  # seconds idle before a chat stream gets ": keepalive"; -1 turns it off
 
+  # trusted_proxies: ['10.0.0.0/8', '192.0.2.5']  # X-Forwarded-For from these gives the client address
+
 log:
   level: 'info'   # debug, info, warn, error
   format: 'json'  # json, console
+
+# request_log:
+#   enabled: true
+#   output: 'elasticsearch'  # elasticsearch (9.x), opensearch (3.x)
+#   addresses: ['https://192.0.2.20:9200']
+#   username: 'aiproxy_writer'
+#   password: 'CHANGEME'
+#   # api_key: ''            # elasticsearch only
+#   # cloud_id: ''           # elasticsearch only
+#   # tls:
+#   #   ca_file: '/path/to/cluster-ca.pem'
+#   #   insecure_skip_verify: false
+#   # aws:                   # opensearch only; SigV4 with the default AWS credential chain
+#   #   enabled: true
+#   #   region: 'eu-west-1'
+#   #   service: 'es'        # es (managed domain), aoss (serverless)
+#   # reader:                # credentials used to read requests back; empty fields use the writer's
+#   #   username: 'aiproxy_reader'
+#   #   password: 'CHANGEME'
+#   index: 'aiproxy-requests'  # chunks go to <index>-chunks
+#   template:
+#     overwrite: 'if_newer'  # never, always, if_newer
+#     # file: '/etc/aiproxy/requests-template.json'
+#     # chunks_file: '/etc/aiproxy/chunks-template.json'
+#   policy:                  # ILM on elasticsearch, ISM on opensearch
+#     enabled: true
+#     # name: 'aiproxy-requests'
+#     overwrite: 'if_newer'
+#     retention_days: 30
+#     # file: '/etc/aiproxy/policy.json'
+#   bodies: 'full'           # full, metadata
+#   media: 'keep'            # keep, digest
+#   routes: [chat_completions, completions, embeddings, rerank, infill]
+#   main_document_bytes: 1048576
+#   text_chunk_bytes: 262144
+#   raw_chunk_bytes: 1048576
+#   queue_bytes: 268435456
+#   bulk:
+#     flush_bytes: 5242880
+#     flush_interval: 5      # seconds
 
 pools:
   - model: 'MODEL-NAME'

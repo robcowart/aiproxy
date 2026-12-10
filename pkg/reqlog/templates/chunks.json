@@ -1,0 +1,38 @@
+{
+  "index_patterns": ["{{.ChunksIndex}}"],
+  "data_stream": {},
+  "priority": 200,
+  "version": {{.Version}},
+  "_meta": {"managed_by": "aiproxy", "description": "aiproxy request log chunks"},
+  "template": {
+    "settings": {
+      "index.codec": "best_compression",
+      "index.refresh_interval": "10s",
+      "index.highlight.max_analyzed_offset": 2000000{{if and .Elasticsearch .Policy}},
+      "index.lifecycle.name": "{{.Policy}}"{{end}}
+    },
+    "mappings": {
+      "dynamic": false,
+      "properties": {
+        "@timestamp": {"type": "date"},
+        "event": {"properties": {"id": {"type": "keyword"}}},
+        "aiproxy": {"properties": {
+          "request_id": {"type": "keyword"},
+          "route": {"type": "keyword"},
+          "pool": {"type": "keyword"}
+        }},
+        "chunk": {"properties": {
+          "path": {"type": "keyword"},
+          "seq": {"type": "integer"},
+          "count": {"type": "integer"},
+          "offset": {"type": "long"},
+          "bytes": {"type": "integer"},
+          "encoding": {"type": "keyword"}
+        }},
+        "text": {"type": "text"},
+        "context_before": {"type": "text"},
+        "raw": {"type": "text", "index": false}
+      }
+    }
+  }
+}

@@ -1,0 +1,16 @@
+{
+  "policy": {
+    "_meta": {"managed_by": "aiproxy", "aiproxy_version": {{.Version}}},
+    "phases": {
+      "hot": {
+        "actions": {
+          "rollover": {"max_primary_shard_size": "30gb", "max_age": "7d"}
+        }
+      },
+      "delete": {
+        "min_age": "{{.RetentionDays}}d",
+        "actions": {"delete": {}}
+      }
+    }
+  }
+}

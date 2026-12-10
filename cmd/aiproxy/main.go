@@ -15,6 +15,7 @@ import (
 	"github.com/robcowart/aiproxy/pkg/frontend"
 	"github.com/robcowart/aiproxy/pkg/logging"
 	"github.com/robcowart/aiproxy/pkg/metrics"
+	"github.com/robcowart/aiproxy/pkg/reqlog"
 	"github.com/robcowart/aiproxy/pkg/schema"
 	"github.com/spf13/pflag"
 	"go.uber.org/zap"
@@ -67,6 +68,22 @@ func run(configPath string) error {
 
 	fwd := backend.NewForwarder(log.Named("backend"), m)
 	srv := frontend.NewFrontend(cfg, pools, fwd, log.Named("frontend"), m)
+
+	if cfg.RequestLog.Enabled {
+		sink, err := reqlog.New(ctx, cfg.RequestLog, log.Named("reqlog"), m)
+		if err != nil {
+			return fmt.Errorf("request log: %w", err)
+		}
+		sink.Start()
+		srv.SetRequestLog(sink)
+		defer func() {
+			closeCtx, cancel := context.WithTimeout(context.Background(), frontend.ShutdownTimeout)
+			defer cancel()
+			if err := sink.Close(closeCtx); err != nil {
+				log.Warn("request log did not finish writing before shutdown", zap.Error(err))
+			}
+		}()
+	}
 
 	if err := srv.ListenAndServe(ctx); err != nil {
 		return err

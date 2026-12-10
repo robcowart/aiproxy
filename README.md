@@ -137,6 +137,67 @@ The OpenRouter `reasoning` object (`effort`, `max_tokens`, `exclude`, `enabled`)
 
 With Anthropic, `max_tokens` is raised above the budget when needed, and `temperature` and `top_p` are dropped, because extended thinking rejects them. Gemini returns thoughts only when reasoning was asked for and not excluded.
 
+## Request logging
+
+With `request_log.enabled: true`, aiproxy writes every request and response to Elasticsearch 9.x or OpenSearch 3.x. Each exchange is one document in the `aiproxy-requests` data stream. A streamed reply is joined back into one response object, the same shape as a non-streamed reply. Nothing is truncated: values too large for one document move to the `aiproxy-requests-chunks` data stream, and aiproxy can rebuild the exact request and response from the event id. See the `request_log` block in [`config.yaml`](config.yaml) for all options.
+
+Logging never slows down or fails a request. Entries wait in a memory queue of `queue_bytes` (default 256 MiB) and are sent with the bulk API every `bulk.flush_interval` seconds, or sooner when `bulk.flush_bytes` is reached. If the cluster is down at startup, aiproxy serves requests and connects in the background. When the queue is full, new entries are dropped and counted in `aiproxy_reqlog_entries_total{result="dropped"}`. On shutdown, aiproxy waits up to the shutdown timeout for the queue to empty.
+
+### What is logged
+
+- The request as the client sent it, under `request`. Pool `parameters` that aiproxy applied are under `aiproxy.overrides`.
+- The response as the client received it, under `response`. Reasoning removed by `reasoning.exclude: true` is put back as `reasoning_content` in the logged response, and `aiproxy.reasoning_excluded` is set to `true`.
+- ECS fields: `@timestamp`, `event.id` (a UUIDv7), `event.duration`, `event.outcome`, `client.ip` and `client.port`, `source.ip`, `url.path`, `http.request.method`, `http.response.status_code`, `user_agent.original`.
+- aiproxy fields: `aiproxy.request_id` (the `X-Request-Id`), `route`, `model`, `pool`, `schema`, `instance`, `stream`, `usage`, `time_to_first_token`, and `attempts`, one per model tried from `models`.
+
+A body that is not JSON is stored as a string in `aiproxy.request_body` or `aiproxy.response_body`, or as base64 in `aiproxy.request_body_base64` or `aiproxy.response_body_base64` when it is not UTF-8. `bodies: metadata` logs everything except the bodies. `routes` selects what is logged: `chat_completions`, `completions`, `embeddings`, `rerank`, `infill`, `tokenize`, `detokenize`, `apply_template`, `props`, `models` and `other`. `/health` and `/metrics` are never logged.
+
+`client.ip` is the TCP peer, unless the peer is in `server.trusted_proxies`. Then aiproxy reads `X-Forwarded-For` from the right, skips trusted addresses, and uses the first untrusted one. `source.ip` is always the TCP peer.
+
+### Large documents and chunks
+
+A main document is kept under `main_document_bytes` (default 1 MiB). The rest is moved to chunk documents, and the main document records each move in `aiproxy.manifest`:
+
+- Message `content` arrays are joined into one text string, so search and highlighting see the text. The parts are kept, and the array is rebuilt exactly.
+- Base64 media (image, audio and video data URLs, `input_audio`) moves to raw chunks of `raw_chunk_bytes` (default 1 MiB) and is replaced by `aiproxy-chunk://<event.id>/<path>`. `media: digest` stores only the MIME type, size and sha256.
+- Long strings keep a 4 KiB preview in the main document. The rest goes to text chunks of `text_chunk_bytes` (default 256 KiB). Each chunk has a `text` field for search and 256 bytes of `context_before`, so a phrase across a cut can still be found.
+- Large arrays or objects, such as a big `messages` list or embeddings, move to raw chunks as JSON.
+
+If a document is rejected for a mapping error, aiproxy sends it again with `request` and `response` stored as strings in `aiproxy.request_json` and `aiproxy.response_json`. Nothing is lost.
+
+`reqlog.Reader.Get` takes an `event.id` and returns the rebuilt request and response. It reports missing and omitted values instead of failing. `Reader.OpenValue` streams one moved value, such as an image, and checks its sha256. A chunk document has `event.id`, `chunk.path`, `chunk.seq` and `chunk.count`, so `event.id:<id>` in Kibana or OpenSearch Dashboards finds every document of one exchange.
+
+### Templates and lifecycle
+
+On connect, aiproxy installs an index template for each data stream and, unless `policy.enabled: false`, an ILM policy (Elasticsearch) or ISM policy (OpenSearch). The policy rolls over at 30 GB per primary shard or 7 days, and deletes indices `retention_days` (default 30) after rollover. `template.overwrite` and `policy.overwrite` control what happens when one already exists:
+
+| Value | Effect |
+| --- | --- |
+| `never` | Keep the existing one |
+| `if_newer` | Replace it only when it is older than aiproxy's built-in version (default) |
+| `always` | Replace it on every connect |
+
+`template.file`, `template.chunks_file` and `policy.file` replace the built-in templates. They are Go templates and can use `{{.Index}}`, `{{.ChunksIndex}}`, `{{.Policy}}`, `{{.RetentionDays}}` and `{{.Version}}`. The built-in templates are in [`pkg/reqlog/templates`](pkg/reqlog/templates). The mappings cover the OpenAI, OpenRouter, llama.cpp and vLLM request and response fields. Objects with arbitrary keys, such as tool `parameters`, `response_format` and `chat_template_kwargs`, are `flattened` on Elasticsearch and `flat_object` on OpenSearch. `tool_choice`, `function_call`, `logit_bias`, `guided_json`, `logits_processors` and the `/tokenize` response `tokens` can be a scalar or an object, so an object is stored as a JSON string, and the rebuild restores it. A stream that is not OpenAI or llama.cpp is kept as `response.frames`, the data of each SSE event as sent. Large arrays such as `logprobs` and token ids are stored but not indexed. The mappings are `dynamic: false`, so other fields do not add mapped fields. They are still stored in `_source` and returned. The index names do not match `logs-*-*`, so the built-in `logs` template, and its synthetic `_source`, do not apply.
+
+The writer needs to manage index templates and policies, create and auto-create the data streams, and write documents. The reader needs only `read` on both data streams.
+
+### Cluster guidance
+
+- The default sizes are safe for a default cluster. `http.max_content_length` defaults to 100 MB, and a bulk request is about `flush_bytes` (5 MiB). Keep `flush_bytes` well under that limit, and keep `main_document_bytes`, `text_chunk_bytes` and `raw_chunk_bytes` at a few MiB or less. Documents over a few MiB use much heap during indexing and slow down search and highlighting.
+- The templates set `index.codec: best_compression`, a 10s `refresh_interval`, and `index.highlight.max_analyzed_offset: 2000000`, so highlighting works on full text chunks.
+- Most of the volume is chunks. One or two primary shards per data stream is usually enough. Add replicas to suit your cluster.
+- `_source` holds the bodies, so plan disk for the full traffic until `retention_days`. Use `bodies: metadata` or `media: digest` to log much less.
+- On Amazon OpenSearch Service, set `aws.enabled: true` with `region` and `service` (`es` or `aoss`). Credentials come from the default AWS chain. The bulk request size limit there depends on the instance type (10 MB on the smallest), so keep `flush_bytes` under it.
+
+### Metrics
+
+| Metric | Meaning |
+| --- | --- |
+| `aiproxy_reqlog_entries_total{result}` | Entries `queued`, `indexed`, `dropped` or `failed` |
+| `aiproxy_reqlog_documents_total{type,result}` | Main and chunk documents `indexed` or `failed` |
+| `aiproxy_reqlog_queue_bytes` | Bytes waiting to be written |
+| `aiproxy_reqlog_connected` | 1 when the cluster is reachable and the templates are installed |
+
 ## Example `docker-compose.yaml`
 
 ```yaml

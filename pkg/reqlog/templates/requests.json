@@ -1,0 +1,460 @@
+{
+  "index_patterns": ["{{.Index}}"],
+  "data_stream": {},
+  "priority": 200,
+  "version": {{.Version}},
+  "_meta": {"managed_by": "aiproxy", "description": "aiproxy request log"},
+  "template": {
+    "settings": {
+      "index.codec": "best_compression",
+      "index.refresh_interval": "10s",
+      "index.mapping.ignore_malformed": true,
+      "index.mapping.total_fields.limit": 2000,
+      "index.highlight.max_analyzed_offset": 2000000{{if and .Elasticsearch .Policy}},
+      "index.lifecycle.name": "{{.Policy}}"{{end}}
+    },
+    "mappings": {
+      "dynamic": false,
+      "properties": {
+        "@timestamp": {"type": "date"},
+        "ecs": {"properties": {"version": {"type": "keyword"}}},
+        "event": {"properties": {
+          "id": {"type": "keyword"},
+          "dataset": {"type": "keyword"},
+          "start": {"type": "date"},
+          "end": {"type": "date"},
+          "duration": {"type": "long"},
+          "outcome": {"type": "keyword"}
+        }},
+        "client": {"properties": {
+          "ip": {"type": "ip"},
+          "port": {"type": "integer"},
+          "address": {"type": "keyword"}
+        }},
+        "source": {"properties": {
+          "ip": {"type": "ip"},
+          "port": {"type": "integer"},
+          "address": {"type": "keyword"}
+        }},
+        "user_agent": {"properties": {"original": {"type": "keyword", "ignore_above": 1024}}},
+        "url": {"properties": {
+          "path": {"type": "keyword", "ignore_above": 2048},
+          "query": {"type": "keyword", "ignore_above": 2048}
+        }},
+        "http": {"properties": {
+          "request": {"properties": {
+            "id": {"type": "keyword"},
+            "method": {"type": "keyword"},
+            "bytes": {"type": "long"}
+          }},
+          "response": {"properties": {
+            "status_code": {"type": "integer"},
+            "bytes": {"type": "long"},
+            "mime_type": {"type": "keyword"}
+          }}
+        }},
+        "aiproxy": {"properties": {
+          "format_version": {"type": "integer"},
+          "request_id": {"type": "keyword"},
+          "session_id": {"type": "keyword"},
+          "route": {"type": "keyword"},
+          "model": {"type": "keyword"},
+          "pool": {"type": "keyword"},
+          "schema": {"type": "keyword"},
+          "instance": {"type": "keyword"},
+          "stream": {"type": "boolean"},
+          "time_to_first_token": {"type": "long"},
+          "reasoning_excluded": {"type": "boolean"},
+          "bodies": {"type": "keyword"},
+          "chunked": {"type": "boolean"},
+          "overrides": {{.Flat}},
+          "request_body": {"type": "text"},
+          "response_body": {"type": "text"},
+          "request_body_base64": {"type": "binary"},
+          "response_body_base64": {"type": "binary"},
+          "request_json": {"type": "text"},
+          "response_json": {"type": "text"},
+          "usage": {"properties": {
+            "prompt_tokens": {"type": "integer"},
+            "completion_tokens": {"type": "integer"},
+            "total_tokens": {"type": "integer"}
+          }},
+          "attempts": {"properties": {
+            "model": {"type": "keyword"},
+            "pool": {"type": "keyword"},
+            "instance": {"type": "keyword"},
+            "status": {"type": "integer"},
+            "error": {"type": "keyword", "ignore_above": 1024}
+          }},
+          "manifest": {"properties": {
+            "op": {"type": "keyword"},
+            "path": {"type": "keyword", "ignore_above": 1024},
+            "to": {"type": "keyword", "ignore_above": 1024},
+            "bytes": {"type": "long"},
+            "chunks": {"type": "integer"},
+            "preview": {"type": "integer"},
+            "mime": {"type": "keyword"},
+            "sha256": {"type": "keyword"},
+            "lens": {"type": "long", "index": false}
+          }}
+        }},
+        "request": {"properties": {
+          "model": {"type": "keyword"},
+          "models": {"type": "keyword"},
+          "messages": {"properties": {
+            "role": {"type": "keyword"},
+            "name": {"type": "keyword", "ignore_above": 1024},
+            "content": {"type": "text"},
+            "content_parts": {"properties": {
+              "type": {"type": "keyword"},
+              "text": {"type": "text"},
+              "image_url": {"properties": {
+                "url": {"type": "keyword", "ignore_above": 8191},
+                "detail": {"type": "keyword"}
+              }},
+              "input_audio": {"properties": {
+                "data": {"type": "keyword", "ignore_above": 8191},
+                "format": {"type": "keyword"}
+              }},
+              "input_video": {"properties": {
+                "data": {"type": "keyword", "ignore_above": 8191},
+                "format": {"type": "keyword"}
+              }},
+              "video_url": {"properties": {"url": {"type": "keyword", "ignore_above": 8191}}},
+              "file": {"properties": {
+                "filename": {"type": "keyword", "ignore_above": 1024},
+                "file_id": {"type": "keyword", "ignore_above": 1024},
+                "file_data": {"type": "keyword", "ignore_above": 8191}
+              }},
+              "cache_control": {{.Flat}}
+            }},
+            "reasoning_content": {"type": "text"},
+            "reasoning": {"type": "text"},
+            "reasoning_details": {{.Flat}},
+            "refusal": {"type": "text"},
+            "tool_call_id": {"type": "keyword", "ignore_above": 1024},
+            "tool_calls": {"properties": {
+              "id": {"type": "keyword", "ignore_above": 1024},
+              "type": {"type": "keyword"},
+              "index": {"type": "integer"},
+              "function": {"properties": {
+                "name": {"type": "keyword", "ignore_above": 1024},
+                "arguments": {"type": "text"}
+              }}
+            }},
+            "provider_state": {{.Flat}},
+            "annotations": {{.Flat}},
+            "audio": {{.Flat}},
+            "prefix": {"type": "boolean"}
+          }},
+          "prompt": {"type": "text"},
+          "suffix": {"type": "text"},
+          "input": {"type": "text"},
+          "input_prefix": {"type": "text"},
+          "input_suffix": {"type": "text"},
+          "input_extra": {"properties": {
+            "filename": {"type": "keyword", "ignore_above": 1024},
+            "text": {"type": "text"}
+          }},
+          "query": {"type": "text"},
+          "documents": {"type": "text"},
+          "content": {"type": "text"},
+          "tokens": {"type": "long", "index": false, "doc_values": false},
+
+          "stream": {"type": "boolean"},
+          "stream_options": {"properties": {
+            "include_usage": {"type": "boolean"},
+            "include_obfuscation": {"type": "boolean"}
+          }},
+          "n": {"type": "integer"},
+          "best_of": {"type": "integer"},
+          "echo": {"type": "boolean"},
+          "stop": {"type": "keyword", "ignore_above": 1024},
+          "max_tokens": {"type": "integer"},
+          "max_completion_tokens": {"type": "integer"},
+          "min_tokens": {"type": "integer"},
+          "n_predict": {"type": "integer"},
+          "temperature": {"type": "float"},
+          "top_p": {"type": "float"},
+          "top_k": {"type": "integer"},
+          "min_p": {"type": "float"},
+          "top_a": {"type": "float"},
+          "typical_p": {"type": "float"},
+          "presence_penalty": {"type": "float"},
+          "frequency_penalty": {"type": "float"},
+          "repetition_penalty": {"type": "float"},
+          "repeat_penalty": {"type": "float"},
+          "repeat_last_n": {"type": "integer"},
+          "length_penalty": {"type": "float"},
+          "seed": {"type": "long"},
+          "logprobs": {"type": "boolean"},
+          "top_logprobs": {"type": "integer"},
+          "n_probs": {"type": "integer"},
+          "logit_bias": {"type": "keyword", "ignore_above": 8191},
+          "user": {"type": "keyword", "ignore_above": 1024},
+          "session_id": {"type": "keyword", "ignore_above": 1024},
+
+          "tools": {"properties": {
+            "type": {"type": "keyword"},
+            "function": {"properties": {
+              "name": {"type": "keyword", "ignore_above": 1024},
+              "description": {"type": "text"},
+              "parameters": {{.Flat}},
+              "strict": {"type": "boolean"}
+            }}
+          }},
+          "tool_choice": {"type": "keyword", "ignore_above": 8191},
+          "parallel_tool_calls": {"type": "boolean"},
+          "functions": {{.Flat}},
+          "function_call": {"type": "keyword", "ignore_above": 8191},
+          "response_format": {{.Flat}},
+          "json_schema": {{.Flat}},
+          "grammar": {"type": "text"},
+          "guided_json": {"type": "keyword", "ignore_above": 8191},
+          "guided_regex": {"type": "keyword", "ignore_above": 8191},
+          "guided_choice": {"type": "keyword", "ignore_above": 1024},
+          "guided_grammar": {"type": "text"},
+          "guided_decoding_backend": {"type": "keyword"},
+          "structured_outputs": {{.Flat}},
+
+          "reasoning": {"properties": {
+            "effort": {"type": "keyword"},
+            "max_tokens": {"type": "integer"},
+            "exclude": {"type": "boolean"},
+            "enabled": {"type": "boolean"}
+          }},
+          "reasoning_effort": {"type": "keyword"},
+          "reasoning_format": {"type": "keyword"},
+          "include_reasoning": {"type": "boolean"},
+          "reasoning_budget_tokens": {"type": "integer"},
+          "thinking_token_budget": {"type": "integer"},
+          "chat_template": {"type": "text", "index": false},
+          "chat_template_kwargs": {{.Flat}},
+          "add_generation_prompt": {"type": "boolean"},
+          "continue_final_message": {"type": "boolean"},
+
+          "provider": {{.Flat}},
+          "route": {"type": "keyword"},
+          "transforms": {"type": "keyword"},
+          "plugins": {{.Flat}},
+          "usage": {"properties": {"include": {"type": "boolean"}}},
+          "metadata": {{.Flat}},
+          "prediction": {{.Flat}},
+          "modalities": {"type": "keyword"},
+          "audio": {{.Flat}},
+          "web_search_options": {{.Flat}},
+          "service_tier": {"type": "keyword"},
+          "store": {"type": "boolean"},
+          "verbosity": {"type": "keyword"},
+          "prompt_cache_key": {"type": "keyword", "ignore_above": 1024},
+          "safety_identifier": {"type": "keyword", "ignore_above": 1024},
+
+          "encoding_format": {"type": "keyword"},
+          "dimensions": {"type": "integer"},
+          "embd_normalize": {"type": "integer"},
+          "top_n": {"type": "integer"},
+          "return_documents": {"type": "boolean"},
+          "return_text": {"type": "boolean"},
+          "add_special": {"type": "boolean"},
+          "parse_special": {"type": "boolean"},
+          "with_pieces": {"type": "boolean"},
+
+          "cache_prompt": {"type": "boolean"},
+          "id_slot": {"type": "integer"},
+          "n_keep": {"type": "integer"},
+          "n_indent": {"type": "integer"},
+          "n_cmpl": {"type": "integer"},
+          "min_keep": {"type": "integer"},
+          "ignore_eos": {"type": "boolean"},
+          "samplers": {"type": "keyword"},
+          "dynatemp_range": {"type": "float"},
+          "dynatemp_exponent": {"type": "float"},
+          "mirostat": {"type": "integer"},
+          "mirostat_tau": {"type": "float"},
+          "mirostat_eta": {"type": "float"},
+          "dry_multiplier": {"type": "float"},
+          "dry_base": {"type": "float"},
+          "dry_allowed_length": {"type": "integer"},
+          "dry_penalty_last_n": {"type": "integer"},
+          "dry_sequence_breakers": {"type": "keyword", "ignore_above": 1024},
+          "xtc_probability": {"type": "float"},
+          "xtc_threshold": {"type": "float"},
+          "t_max_predict_ms": {"type": "long"},
+          "t_max_prompt_ms": {"type": "long"},
+          "return_tokens": {"type": "boolean"},
+          "return_progress": {"type": "boolean"},
+          "timings_per_token": {"type": "boolean"},
+          "post_sampling_probs": {"type": "boolean"},
+          "parse_tool_calls": {"type": "boolean"},
+          "thinking_forced_open": {"type": "boolean"},
+          "lora": {"properties": {
+            "id": {"type": "integer"},
+            "scale": {"type": "float"}
+          }},
+
+          "use_beam_search": {"type": "boolean"},
+          "stop_token_ids": {"type": "long"},
+          "include_stop_str_in_output": {"type": "boolean"},
+          "skip_special_tokens": {"type": "boolean"},
+          "spaces_between_special_tokens": {"type": "boolean"},
+          "add_special_tokens": {"type": "boolean"},
+          "truncate_prompt_tokens": {"type": "integer"},
+          "prompt_logprobs": {"type": "integer"},
+          "allowed_token_ids": {"type": "long", "index": false, "doc_values": false},
+          "bad_words": {"type": "keyword", "ignore_above": 1024},
+          "logits_processors": {"type": "keyword", "ignore_above": 8191},
+          "mm_processor_kwargs": {{.Flat}},
+          "priority": {"type": "integer"},
+          "request_id": {"type": "keyword", "ignore_above": 1024},
+          "return_tokens_as_token_ids": {"type": "boolean"},
+          "cache_salt": {"type": "keyword", "ignore_above": 1024},
+          "kv_transfer_params": {{.Flat}},
+          "vllm_xargs": {{.Flat}}
+        }},
+        "response": {"properties": {
+          "id": {"type": "keyword", "ignore_above": 1024},
+          "object": {"type": "keyword"},
+          "created": {"type": "long"},
+          "model": {"type": "keyword"},
+          "provider": {"type": "keyword"},
+          "system_fingerprint": {"type": "keyword", "ignore_above": 1024},
+          "service_tier": {"type": "keyword"},
+          "choices": {"properties": {
+            "index": {"type": "integer"},
+            "finish_reason": {"type": "keyword"},
+            "native_finish_reason": {"type": "keyword"},
+            "stop_reason": {"type": "keyword", "ignore_above": 1024},
+            "text": {"type": "text"},
+            "message": {"properties": {
+              "role": {"type": "keyword"},
+              "content": {"type": "text"},
+              "reasoning_content": {"type": "text"},
+              "reasoning": {"type": "text"},
+              "reasoning_details": {{.Flat}},
+              "refusal": {"type": "text"},
+              "tool_calls": {"properties": {
+                "id": {"type": "keyword", "ignore_above": 1024},
+                "type": {"type": "keyword"},
+                "index": {"type": "integer"},
+                "function": {"properties": {
+                  "name": {"type": "keyword", "ignore_above": 1024},
+                  "arguments": {"type": "text"}
+                }}
+              }},
+              "provider_state": {{.Flat}},
+              "annotations": {{.Flat}},
+              "audio": {{.Flat}}
+            }},
+            "logprobs": {"properties": {
+              "content": {"properties": {"token": {"type": "keyword", "index": false, "doc_values": false}, "logprob": {"type": "float", "index": false, "doc_values": false}, "bytes": {"type": "integer", "index": false, "doc_values": false}, "top_logprobs": {"properties": {"token": {"type": "keyword", "index": false, "doc_values": false}, "logprob": {"type": "float", "index": false, "doc_values": false}, "bytes": {"type": "integer", "index": false, "doc_values": false}}}}},
+              "refusal": {"properties": {"token": {"type": "keyword", "index": false, "doc_values": false}, "logprob": {"type": "float", "index": false, "doc_values": false}, "bytes": {"type": "integer", "index": false, "doc_values": false}, "top_logprobs": {"properties": {"token": {"type": "keyword", "index": false, "doc_values": false}, "logprob": {"type": "float", "index": false, "doc_values": false}, "bytes": {"type": "integer", "index": false, "doc_values": false}}}}},
+              "tokens": {"type": "keyword", "index": false, "doc_values": false},
+              "token_logprobs": {"type": "float", "index": false, "doc_values": false},
+              "top_logprobs": {{.Flat}},
+              "text_offset": {"type": "integer", "index": false, "doc_values": false}
+            }},
+            "token_ids": {"type": "long", "index": false, "doc_values": false}
+          }},
+          "usage": {"properties": {
+            "prompt_tokens": {"type": "integer"},
+            "completion_tokens": {"type": "integer"},
+            "total_tokens": {"type": "integer"},
+            "prompt_tokens_details": {"properties": {
+              "cached_tokens": {"type": "integer"},
+              "created_cache_tokens": {"type": "integer"},
+              "cache_write_tokens": {"type": "integer"},
+              "audio_tokens": {"type": "integer"}
+            }},
+            "completion_tokens_details": {"properties": {
+              "reasoning_tokens": {"type": "integer"},
+              "audio_tokens": {"type": "integer"},
+              "image_tokens": {"type": "integer"},
+              "accepted_prediction_tokens": {"type": "integer"},
+              "rejected_prediction_tokens": {"type": "integer"}
+            }},
+            "cost": {"type": "double"},
+            "is_byok": {"type": "boolean"},
+            "cost_details": {{.Flat}},
+            "server_tool_use": {{.Flat}}
+          }},
+          "timings": {"properties": {
+            "cache_n": {"type": "integer"},
+            "prompt_n": {"type": "integer"},
+            "prompt_ms": {"type": "double"},
+            "prompt_per_token_ms": {"type": "double"},
+            "prompt_per_second": {"type": "double"},
+            "predicted_n": {"type": "integer"},
+            "predicted_ms": {"type": "double"},
+            "predicted_per_token_ms": {"type": "double"},
+            "predicted_per_second": {"type": "double"},
+            "draft_n": {"type": "integer"},
+            "draft_n_accepted": {"type": "integer"}
+          }},
+          "prompt_text": {"type": "text"},
+          "prompt_token_ids": {"type": "long", "index": false, "doc_values": false},
+          "prompt_logprobs": {{.Flat}},
+          "kv_transfer_params": {{.Flat}},
+          "error": {"properties": {
+            "message": {"type": "text"},
+            "type": {"type": "keyword"},
+            "code": {"type": "keyword", "ignore_above": 1024},
+            "param": {"type": "keyword", "ignore_above": 1024},
+            "metadata": {{.Flat}}
+          }},
+
+          "data": {"properties": {
+            "object": {"type": "keyword"},
+            "index": {"type": "integer"},
+            "embedding": {"type": "float", "index": false, "doc_values": false},
+            "id": {"type": "keyword", "ignore_above": 1024},
+            "aliases": {"type": "keyword", "ignore_above": 1024},
+            "owned_by": {"type": "keyword"},
+            "created": {"type": "long"},
+            "context_length": {"type": "integer"},
+            "max_model_len": {"type": "integer"},
+            "architecture": {{.Flat}},
+            "top_provider": {{.Flat}},
+            "default_parameters": {{.Flat}},
+            "meta": {{.Flat}}
+          }},
+          "results": {"properties": {
+            "index": {"type": "integer"},
+            "relevance_score": {"type": "float"},
+            "document": {"properties": {"text": {"type": "text"}}}
+          }},
+
+          "content": {"type": "text"},
+          "prompt": {"type": "text"},
+          "tokens": {"type": "long", "index": false, "doc_values": false},
+          "index": {"type": "integer"},
+          "id_slot": {"type": "integer"},
+          "stop": {"type": "boolean"},
+          "stop_type": {"type": "keyword"},
+          "stopping_word": {"type": "keyword", "ignore_above": 1024},
+          "tokens_predicted": {"type": "integer"},
+          "tokens_evaluated": {"type": "integer"},
+          "tokens_cached": {"type": "integer"},
+          "truncated": {"type": "boolean"},
+          "has_new_line": {"type": "boolean"},
+          "generation_settings": {{.Flat}},
+          "completion_probabilities": {"properties": {"id": {"type": "long", "index": false, "doc_values": false}, "token": {"type": "keyword", "index": false, "doc_values": false}, "logprob": {"type": "float", "index": false, "doc_values": false}, "prob": {"type": "float", "index": false, "doc_values": false}, "bytes": {"type": "integer", "index": false, "doc_values": false}, "top_logprobs": {"properties": {"id": {"type": "long", "index": false, "doc_values": false}, "token": {"type": "keyword", "index": false, "doc_values": false}, "logprob": {"type": "float", "index": false, "doc_values": false}, "bytes": {"type": "integer", "index": false, "doc_values": false}}}, "top_probs": {"properties": {"id": {"type": "long", "index": false, "doc_values": false}, "token": {"type": "keyword", "index": false, "doc_values": false}, "prob": {"type": "float", "index": false, "doc_values": false}, "bytes": {"type": "integer", "index": false, "doc_values": false}}}}},
+
+          "default_generation_settings": {{.Flat}},
+          "total_slots": {"type": "integer"},
+          "model_path": {"type": "keyword", "ignore_above": 1024},
+          "model_alias": {"type": "keyword", "ignore_above": 1024},
+          "chat_template": {"type": "text", "index": false},
+          "chat_template_caps": {{.Flat}},
+          "modalities": {{.Flat}},
+          "build_info": {"type": "keyword", "ignore_above": 1024},
+          "bos_token": {"type": "keyword", "ignore_above": 1024},
+          "eos_token": {"type": "keyword", "ignore_above": 1024},
+          "is_sleeping": {"type": "boolean"},
+          "webui": {"type": "boolean"},
+
+          "frames": {"type": "text"}
+        }}
+      }
+    }
+  }
+}

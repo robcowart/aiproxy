@@ -13,6 +13,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
 	"slices"
 	"sort"
 	"sync"
@@ -21,6 +22,7 @@ import (
 	"github.com/robcowart/aiproxy/pkg/backend"
 	"github.com/robcowart/aiproxy/pkg/config"
 	"github.com/robcowart/aiproxy/pkg/metrics"
+	"github.com/robcowart/aiproxy/pkg/reqlog"
 	"github.com/robcowart/aiproxy/pkg/schema"
 	"go.uber.org/zap"
 )
@@ -51,6 +53,9 @@ type Frontend struct {
 
 	modelsMu    sync.Mutex
 	modelsCache map[string]modelsCacheEntry
+
+	reqlog         RequestLog
+	trustedProxies []netip.Prefix
 }
 
 // NewFrontend wires routes, middleware, and dependencies.
@@ -67,6 +72,7 @@ func NewFrontend(cfg *config.Config, pools *backend.Registry, fwd *backend.Forwa
 		keepalive:   cfg.Server.StreamKeepaliveDuration(),
 		modelsCache: make(map[string]modelsCacheEntry),
 	}
+	f.trustedProxies, _ = cfg.Server.TrustedProxyPrefixes()
 	f.handler = f.buildHandler()
 	f.observe = f.buildObserveHandler()
 	return f
@@ -182,7 +188,7 @@ func (f *Frontend) buildHandler() http.Handler {
 
 	var h http.Handler = mux
 	h = requireAPIKey(f.cfg.Server.APIKey, nil, h)
-	h = f.requestLogger(h)
+	h = f.requestLogger(h, true)
 	return h
 }
 
@@ -193,18 +199,30 @@ func (f *Frontend) buildObserveHandler() http.Handler {
 	if f.metrics != nil {
 		mux.Handle("GET /metrics", f.metrics.Handler())
 	}
-	return f.requestLogger(mux)
+	return f.requestLogger(mux, false)
 }
 
-// requestLogger wraps h with a structured zap access log.
-func (f *Frontend) requestLogger(h http.Handler) http.Handler {
+// requestLogger wraps h with a structured zap access log. With capture set, requests to routes the request log
+// wants are also handed to it.
+func (f *Frontend) requestLogger(h http.Handler, capture bool) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()
 		id := requestID(r)
 		w.Header().Set("X-Request-Id", id)
 		r = r.WithContext(backend.WithRequestID(r.Context(), id))
 		rw := &respRecorder{ResponseWriter: w, status: http.StatusOK}
+		var c *captured
+		if capture && f.reqlog != nil {
+			if route := routeName(r.URL.Path); f.reqlog.Wants(route) {
+				c = &captured{route: route, bodies: f.reqlog.Bodies(), eventID: reqlog.NewEventID(start)}
+				rw.capture = c
+				if r.Body != nil {
+					r.Body = &captureBody{ReadCloser: r.Body, c: c}
+				}
+			}
+		}
 		h.ServeHTTP(rw, r)
+		end := time.Now()
 		fields := []zap.Field{
 			zap.String("request_id", id),
 			zap.String("method", r.Method),
@@ -212,7 +230,7 @@ func (f *Frontend) requestLogger(h http.Handler) http.Handler {
 			zap.String("client", r.RemoteAddr),
 			zap.Int("status", rw.status),
 			zap.Int("bytes", rw.bytes),
-			zap.Duration("duration", time.Since(start)),
+			zap.Duration("duration", end.Sub(start)),
 		}
 		if rw.usage != nil {
 			fields = append(fields,
@@ -220,7 +238,13 @@ func (f *Frontend) requestLogger(h http.Handler) http.Handler {
 				zap.Int("completion_tokens", rw.usage.CompletionTokens),
 			)
 		}
+		if c != nil {
+			fields = append(fields, zap.String("event_id", c.eventID))
+		}
 		f.log.Info("client request", fields...)
+		if c != nil {
+			f.reqlog.Log(f.buildEntry(r, rw, c, id, start, end))
+		}
 	})
 }
 
@@ -249,6 +273,7 @@ type respRecorder struct {
 	bytes       int
 	wroteHeader bool
 	usage       *schema.Usage
+	capture     *captured
 }
 
 // setUsage records the token usage for this response so the access-log middleware can include it. nil is ignored so
@@ -275,6 +300,9 @@ func (r *respRecorder) Write(b []byte) (int, error) {
 	}
 	n, err := r.ResponseWriter.Write(b)
 	r.bytes += n
+	if r.capture != nil {
+		r.capture.response(b[:n])
+	}
 	return n, err
 }
 

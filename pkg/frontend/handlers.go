@@ -13,6 +13,7 @@ import (
 
 	"github.com/robcowart/aiproxy/pkg/backend"
 	"github.com/robcowart/aiproxy/pkg/config"
+	"github.com/robcowart/aiproxy/pkg/reqlog"
 	"github.com/robcowart/aiproxy/pkg/schema"
 )
 
@@ -86,6 +87,7 @@ func (f *Frontend) handleChatCompletions(w http.ResponseWriter, r *http.Request)
 		last := i == len(candidates)-1
 		a, fl := f.prepareChat(r, req, model)
 		if fl != nil {
+			noteAttempt(w, reqlog.Attempt{Model: model, Status: fl.status, Error: fl.code})
 			fail = fl
 			if fl.retry && !last {
 				continue
@@ -113,8 +115,11 @@ func (f *Frontend) handleChatCompletions(w http.ResponseWriter, r *http.Request)
 
 		start := time.Now()
 		resp, finish, err := f.fwd.Do(ctx, a.pool, a.inst, a.breq)
+		attempt := reqlog.Attempt{Model: model, Pool: a.pool.Model, Instance: a.inst.URL}
 		if err != nil {
 			a.pool.Release(a.inst)
+			attempt.Status, attempt.Error = http.StatusBadGateway, err.Error()
+			noteAttempt(w, attempt)
 			fail = &chatFailure{status: http.StatusBadGateway, code: "backend_error", msg: err.Error(), retry: true}
 			if ctx.Err() != nil {
 				return
@@ -127,9 +132,15 @@ func (f *Frontend) handleChatCompletions(w http.ResponseWriter, r *http.Request)
 			finish(nil)
 			a.pool.Release(a.inst)
 			f.observeClient(a.pool, "chat_completions", resp.StatusCode, start)
+			attempt.Status = resp.StatusCode
+			noteAttempt(w, attempt)
 			fail = &chatFailure{status: resp.StatusCode, body: body, retry: true}
 			continue
 		}
+		attempt.Status = resp.StatusCode
+		noteAttempt(w, attempt)
+		noteTarget(w, a.pool, a.inst)
+		noteOverrides(w, a.pool)
 		f.serveChat(ctx, w, sse, a, resp, finish, start)
 		_ = resp.Body.Close()
 		a.pool.Release(a.inst)
@@ -215,7 +226,7 @@ func (f *Frontend) serveChat(ctx context.Context, w http.ResponseWriter, sse *ss
 			writeError(w, http.StatusBadGateway, "translate_response", err.Error())
 			return
 		}
-		finishChatResponse(parsed, pool, a.req.ExcludeReasoning())
+		finishChatResponse(w, parsed, pool, a.req.ExcludeReasoning())
 		loggedUsage = parsed.Usage
 		f.observeTokens(pool, inst, "chat_completions", parsed.Usage)
 		recordUsage(w, parsed.Usage)
@@ -240,17 +251,18 @@ func (f *Frontend) serveChat(ctx context.Context, w http.ResponseWriter, sse *ss
 }
 
 // finishChatResponse sets the OpenRouter provider field and drops reasoning the client excluded.
-func finishChatResponse(resp *schema.ChatResponse, pool *backend.Pool, exclude bool) {
+func finishChatResponse(w http.ResponseWriter, resp *schema.ChatResponse, pool *backend.Pool, exclude bool) {
 	resp.Extra = resp.Extra.With("provider", string(pool.Schema))
 	if exclude {
 		for i := range resp.Choices {
+			noteExcludedReasoning(w, resp.Choices[i].Index, resp.Choices[i].Message.ReasoningContent)
 			resp.Choices[i].Message.ReasoningContent = ""
 		}
 	}
 }
 
 // finishChatChunk is finishChatResponse for one stream chunk.
-func finishChatChunk(c []byte, pool *backend.Pool, exclude bool) []byte {
+func finishChatChunk(w http.ResponseWriter, c []byte, pool *backend.Pool, exclude bool) []byte {
 	var chunk schema.ChatStreamChunk
 	if json.Unmarshal(c, &chunk) != nil {
 		return c
@@ -258,6 +270,7 @@ func finishChatChunk(c []byte, pool *backend.Pool, exclude bool) []byte {
 	chunk.Extra = chunk.Extra.With("provider", string(pool.Schema))
 	if exclude {
 		for i := range chunk.Choices {
+			noteExcludedReasoning(w, chunk.Choices[i].Index, chunk.Choices[i].Delta.ReasoningContent)
 			chunk.Choices[i].Delta.ReasoningContent = ""
 		}
 	}
@@ -285,6 +298,7 @@ func (f *Frontend) handleEmbeddings(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer pool.Release(inst)
+	noteTarget(w, pool, inst)
 
 	breq, err := pool.Translator.EmbeddingsBackendRequest(&req)
 	if writeTranslateErr(w, err) {
@@ -324,6 +338,7 @@ func (f *Frontend) handleRerank(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer pool.Release(inst)
+	noteTarget(w, pool, inst)
 
 	breq, err := pool.Translator.RerankBackendRequest(&req)
 	if writeTranslateErr(w, err) {
@@ -376,6 +391,7 @@ func (f *Frontend) handleInfill(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer pool.Release(inst)
+	noteTarget(w, pool, inst)
 
 	breq := &schema.BackendRequest{
 		Method: http.MethodPost,
@@ -716,7 +732,7 @@ func (f *Frontend) streamChat(ctx context.Context, sse *sseWriter, w http.Respon
 			if a.optedOut && len(probe.Choices) == 0 && probe.Usage != nil {
 				continue
 			}
-			sse.data(finishChatChunk(c, pool, exclude))
+			sse.data(finishChatChunk(w, c, pool, exclude))
 		}
 		if done {
 			sse.writeRaw("data: [DONE]\n\n")
